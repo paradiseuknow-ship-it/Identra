@@ -28,6 +28,17 @@ const networkReadiness = require('./agent/networkReadiness');
 
 const sessions = new Map(); // profileId -> { context, page, fp, proxy, profileId, startedAt }
 
+// C217：最近一次「启动时体检」报告 —— 供 launch 路由回传前端。
+// 动机：C195 的出口↔指纹一致性 + C217 的 IP 质量判定此前只走 console 日志，
+// 用户必须手动点「环境体检」才看得到；而机房 IP / 代理池出口这类信号恰恰是
+// 支付被拒（ERT17 / UCF18）的直接原因，必须在启动那一刻就可见。
+const lastIntegrityReports = new Map(); // profileId -> integrity report
+
+// C218：最近一次「启动摘要」—— 与 C217 报告互补：报告说「有没有问题」，摘要说
+// 「这次实际用了哪个出口、自动对齐了什么」。动机：环境健康时前端此前只有一句
+// 「已启动」，用户无法确认体检与基于 IP 的自动对齐是否真的执行过（正向反馈缺失）。
+const lastLaunchSummaries = new Map(); // profileId -> launch summary
+
 // 可选：经中间 SOCKS5 代理（如本机 v2ray）再连上游 rola，避免 rola 因源 IP 地区拒绝连接。
 // 优先读取环境变量 SOCKS5_HOP；未设置时默认使用本机 v2ray 常见端口 127.0.0.1:10808。
 // 若该端口不可用，socksShim 会自动回退到直连 upstream。
@@ -640,6 +651,53 @@ async function resolveLaunchIpGeo(profile, proxy) {
 //     （同一实现，仅绕过 mode 前置）。strict=false（体检失败只跳过该项，绝不阻断启动
 //     ——integrity 的既有契约是「只报警不改行为」），并用 shim 改写前的**原始代理**
 //     （proxySourceOf）做解析 ⇒ ipGeo 60s 缓存 key 稳定，同 profile 连续启动只打一次网络。
+// C218：构造启动摘要（纯函数，无副作用、无网络）。
+//
+// 「是否自动对齐」的判定口径（这是本函数唯一的易错点，按内容形状判定而非标识符）：
+//   generateFingerprint 里 mode='ip' 只是**意图**——地理解析失败时 resolveIpBased 返回 null，
+//   随后的时区/语言分支会静默回退到 override.timezone / 随机池（generate.js 有注释明示）。
+//   若只看 mode==='ip' 就报「已自动对齐」，等于把随机值谎报成按 IP 对齐。
+//   ⇒ 必须同时满足：① mode==='ip'（意图）② 生效值与出口地理**内容等价**（结果）。
+//   两者都成立才写入 autoAligned，否则该项为 null（前端按「手动/固定参数」呈现）。
+//
+// geo 为空（未配代理、地理解析失败、旧缓存无 ipType）⇒ 返回 null：
+// 前端保持原有「已启动」提示，绝不虚构一份摘要。
+function launchSummaryOf(geo, fp) {
+  if (!geo || !fp) return null;
+  const mainTag = (l) => (l ? String(l).split(/[-_]/)[0].toLowerCase() : '');
+  const geoCoord = fp.geolocation || null;
+  const tzAligned = fp.timezoneMode === 'ip'
+    && !!geo.timezone && fp.timezone === geo.timezone;
+  const langAligned = fp.languageMode === 'ip'
+    && !!geo.language && !!mainTag(fp.language) && mainTag(fp.language) === mainTag(geo.language);
+  // 坐标用 0.01° 容差比较（约 1km）：出口库按城市级给出坐标，注入了多少就应等于多少，
+  // 但避免浮点字符串化差异造成假阴性。
+  const geoAligned = !!geoCoord && geoCoord.mode === 'ip'
+    && Number.isFinite(geoCoord.lat) && Number.isFinite(geoCoord.lng)
+    && Number.isFinite(geo.lat) && Number.isFinite(geo.lng)
+    && Math.abs(geoCoord.lat - geo.lat) < 0.01
+    && Math.abs(geoCoord.lng - geo.lng) < 0.01;
+  return {
+    ip: geo.ip || null,
+    ipType: geo.ipType || 'unknown',
+    isp: geo.isp || geo.org || null,
+    country: geo.country || null,
+    countryCode: geo.countryCode || null,
+    region: geo.region || null,
+    city: geo.city || null,
+    // C219：邮编/时区随摘要一起带出，供内置欢迎页展示「出口环境」的完整形状。
+    // 注意 zip 是**地理库对出口 IP 的估算**（交换机/城市级），不是该地址的真实投递邮编；
+    // 展示时必须标注来源，避免被当成可填进账单地址的事实。
+    zip: geo.zip || null,
+    timezone: geo.timezone || null,
+    autoAligned: {
+      timezone: tzAligned ? fp.timezone : null,
+      language: langAligned ? fp.language : null,
+      geolocation: geoAligned ? `${geoCoord.lat.toFixed(2)}, ${geoCoord.lng.toFixed(2)}` : null,
+    },
+  };
+}
+
 async function resolveIpGeoForIntegrity(profile, proxies, needsFresh, freshIpGeo) {
   if (needsFresh) return freshIpGeo;
   try {
@@ -1204,7 +1262,15 @@ async function _launchProfile(profile, proxies) {
     const ipGeoForCheck = await resolveIpGeoForIntegrity(profile, proxies, needsFreshIpGeo, ipGeo);
     const report = runIntegrityCheck(profile, { fp, engineVersion: realVer, proxies, proxy, ipGeo: ipGeoForCheck });
     logIntegrity(profile.id, report);
+    lastIntegrityReports.set(profile.id, report); // C217：随 launch 响应回传前端（只读，不改启动语义）
+    // C218：同时记录本次启动的实际出口与自动对齐结果（健康环境下前端据此给正向回执）。
+    // 摘要为空说明本次拿不到出口地理 ⇒ 清掉旧值，避免前端把上一次的出口当成本次。
+    const summary = launchSummaryOf(ipGeoForCheck, fp);
+    if (summary) lastLaunchSummaries.set(profile.id, summary);
+    else lastLaunchSummaries.delete(profile.id);
   } catch (e) {
+    // C218：体检整体异常时清掉旧摘要——前端宁可退回「已启动」，也不能显示上一次启动的出口。
+    lastLaunchSummaries.delete(profile.id);
     console.warn('[integrity] 体检执行异常(已忽略):', String(e.message || e).slice(0, 200));
   }
 
@@ -1481,25 +1547,118 @@ async function _launchProfile(profile, proxies) {
   // 预热代理连接：建立并认证浏览器→代理的 keep-alive 连接，避免新建标签页首次导航失败
   await warmupProxyConnection(context, proxy);
 
-  // 内置欢迎页：启动后默认打开，直观确认浏览器已活 + 展示指纹概要
-  const welcomeIp = (ipGeo && ipGeo.ip)
-    ? ipGeo.ip
-    : (proxy && proxy.server ? '代理模式（未解析地理，启动前已校验）' : '直连');
+  // 内置欢迎页：启动后默认打开，直观确认浏览器已活 + 展示本次启动的环境状态。
+  // C219：此前页面只有「出口 IP / 时区 / 语言 / UA / 分辨率 / WebRTC」，看不出
+  //   「这个出口能不能拿去注册/支付」（接入类型）与「时区/语言是自动对齐还是手动固定」，
+  //   用户得回控制台看 Toast 才知道。现按**体检所用同一份出口地理**分组展示。
+  // 约束：
+  //   ① 数据源必须是本次启动的 geo（lastLaunchSummaries 只在体检成功后写入；体检异常时已被清空），
+  //      fallback 到 ipGeo 仅用于摘要为空时的兜底，绝不把上一次启动的出口当成本次；
+  //   ② data: URL 的 origin 为 "null"，后端 CORS 白名单不含 null ⇒ 页面无法 fetch 后端，
+  //      只能是启动时刻快照，页面须明示「刷新不会更新」，不伪装成实时；
+  //   ③ 地理库/代理返回的字符串（ISP、城市名）必须 HTML 转义，否则含 & < 的名字会破页。
+  const launchSummary = lastLaunchSummaries.get(profile.id) || launchSummaryOf(ipGeo, fp) || null;
+  const integrityReport = lastIntegrityReports.get(profile.id) || null;
+  const esc = (v) => String(v == null ? '' : v)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  const bdg = (text, kind) => `<span class="b b-${kind}">${esc(text)}</span>`;
+  const IP_TYPE_LABEL = {
+    residential: '住宅宽带', mobile: '移动网络', datacenter: '数据中心/机房',
+    proxy: '代理/VPN', unknown: '类型未知',
+  };
+  const ipType = launchSummary ? launchSummary.ipType : 'unknown';
+  // 颜色只表达「支付/注册可用性」，不表达「是否配置成功」：住宅/移动=可用，机房/代理=建议更换。
+  const ipTypeKind = (ipType === 'residential' || ipType === 'mobile') ? 'ok'
+    : (ipType === 'unknown' ? 'mute' : 'bad');
+  const autoAligned = (launchSummary && launchSummary.autoAligned) || { timezone: null, language: null, geolocation: null };
+  const alignBadge = (v) => (v ? bdg('按 IP 自动对齐', 'ok') : bdg('手动/固定', 'mute'));
+  const geoCoord = fp.geolocation;
+  const coordText = (geoCoord && Number.isFinite(geoCoord.lat) && Number.isFinite(geoCoord.lng))
+    ? `${geoCoord.lat.toFixed(4)}, ${geoCoord.lng.toFixed(4)}`
+    : (geoCoord && geoCoord.mode === 'block' ? '已拒绝（Geolocation 关闭）' : '—');
+  const placeText = launchSummary
+    ? ([launchSummary.country, launchSummary.region, launchSummary.city].filter(Boolean).join(' · ') || '—')
+    : '未解析';
+  const zipText = (launchSummary && launchSummary.zip) ? String(launchSummary.zip) : '';
+  // 分辨率行：profile 的 pixelRatio 可能是长尾浮点（如 1.1979166269302368，
+  // 由自定义分辨率按比例缩放算出），原样打印会溢出一整行；这里只做显示层两位小数，
+  // **不改注入值**（注入值属于指纹面，改动会改变已固化的指纹）。
+  const dprRaw = fp.screen && fp.screen.pixelRatio;
+  const dprText = Number.isFinite(Number(dprRaw)) ? String(Number(Number(dprRaw).toFixed(2))) : String(dprRaw);
+  const ispText = (launchSummary && launchSummary.isp) ? launchSummary.isp : '—';
+  const effectiveTz = (launchSummary && launchSummary.timezone) || fp.timezone || '';
+  const startedAtText = (() => {
+    try {
+      return new Date().toLocaleString('zh-CN', { timeZone: effectiveTz, hour12: false });
+    } catch (e) {
+      return new Date().toLocaleString('zh-CN', { hour12: false });
+    }
+  })();
+  // note(area,true,...) 也记在 results 里且 ok=true ⇒ 只看 !ok 才是真警告（与 logIntegrity 同口径）。
+  const warnItems = integrityReport ? integrityReport.results.filter((r) => !r.ok) : [];
+  const healthBadge = !integrityReport
+    ? bdg('未执行体检', 'mute')
+    : (warnItems.length ? bdg(`体检 ${warnItems.length} 项警告`, 'warn') : bdg('体检通过', 'ok'));
+  const layerText = integrityReport
+    ? '指纹 ' + integrityReport.summary.fingerprint
+      + ' · 存储 ' + integrityReport.summary.storage
+      + ' · 网络 ' + integrityReport.summary.network
+    : '未执行';
+  const welcomeIp = (launchSummary && launchSummary.ip)
+    ? launchSummary.ip
+    : ((ipGeo && ipGeo.ip)
+      ? ipGeo.ip
+      : (proxy && proxy.server ? '代理模式（未解析地理，启动前已校验）' : '直连'));
   const welcomeHtml = `<!doctype html><html><head><meta charset="utf-8"><title>指纹浏览器已启动</title>
-<style>body{font-family:system-ui,-apple-system,sans-serif;background:#0f172a;color:#e2e8f0;display:flex;align-items:center;justify-content:center;height:100vh;margin:0}
-.card{background:#1e293b;padding:30px 38px;border-radius:16px;box-shadow:0 10px 40px rgba(0,0,0,.45);max-width:600px;width:90%}
-h1{margin:0 0 18px;font-size:22px;color:#38bdf8}
-.row{display:flex;justify-content:space-between;gap:16px;padding:7px 0;border-bottom:1px solid #334155;font-size:14px}
-.k{color:#94a3b8;white-space:nowrap}.v{color:#e2e8f0;font-weight:600;text-align:right;word-break:break-all}
-.tip{margin-top:18px;font-size:12px;color:#64748b;line-height:1.6}</style></head>
-<body><div class="card"><h1>✅ 指纹浏览器已启动</h1>
-<div class="row"><span class="k">出口 IP</span><span class="v">${welcomeIp}</span></div>
-<div class="row"><span class="k">时区</span><span class="v">${fp.timezone}</span></div>
-<div class="row"><span class="k">语言</span><span class="v">${fp.language}</span></div>
-<div class="row"><span class="k">UA</span><span class="v">${fp.userAgent}</span></div>
-<div class="row"><span class="k">分辨率</span><span class="v">${fp.screen.width}x${fp.screen.height} @ ${fp.screen.pixelRatio}x</span></div>
-<div class="row"><span class="k">WebRTC</span><span class="v">${fp.webRtc}</span></div>
-<div class="tip">在地址栏输入任意网址即可开始浏览。窗口由本机 Chromium 独立弹出（不是网页内嵌）。如未看到窗口，请检查是否被最小化或在其他桌面。</div>
+<style>*{box-sizing:border-box}
+body{font-family:system-ui,-apple-system,"Segoe UI",sans-serif;background:#0b1220;color:#e2e8f0;margin:0;padding:28px 16px;display:flex;justify-content:center;align-items:flex-start;min-height:100vh}
+.card{background:#111c2e;border:1px solid #1e293b;padding:26px 32px;border-radius:16px;box-shadow:0 10px 40px rgba(0,0,0,.45);max-width:700px;width:100%}
+h1{margin:0;font-size:21px;color:#38bdf8}
+.sub{margin:7px 0 4px;font-size:12px;color:#64748b;line-height:1.6}
+.sec{margin-top:20px}
+.hd{font-size:11px;letter-spacing:.08em;color:#7c8ba1;margin:0 0 6px;display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}
+.row{display:flex;justify-content:space-between;gap:16px;padding:7px 0;border-bottom:1px solid #1e293b;font-size:13.5px;align-items:flex-start}
+.row:last-child{border-bottom:0}
+.k{color:#94a3b8;white-space:nowrap}
+.v{color:#e2e8f0;font-weight:600;text-align:right;word-break:break-all;line-height:1.5}
+.b{display:inline-block;font-size:11px;font-weight:600;padding:1px 7px;border-radius:999px;margin-left:8px;white-space:nowrap;vertical-align:1px}
+.b-ok{background:rgba(16,185,129,.14);color:#34d399;border:1px solid rgba(16,185,129,.35)}
+.b-warn{background:rgba(245,158,11,.14);color:#fbbf24;border:1px solid rgba(245,158,11,.35)}
+.b-bad{background:rgba(244,63,94,.14);color:#fb7185;border:1px solid rgba(244,63,94,.35)}
+.b-mute{background:rgba(100,116,139,.16);color:#94a3b8;border:1px solid rgba(100,116,139,.35)}
+.warns{margin:8px 0 0;padding:10px 12px;background:rgba(245,158,11,.08);border:1px solid rgba(245,158,11,.25);border-radius:10px;font-size:12.5px;color:#fcd34d;line-height:1.7}
+.tip{margin-top:20px;padding-top:14px;border-top:1px solid #1e293b;font-size:12px;color:#64748b;line-height:1.7}</style></head>
+<body><div class="card">
+<h1>✅ 指纹浏览器已启动</h1>
+<div class="sub">启动时刻 ${esc(startedAtText)}（${esc(effectiveTz || '本机时区')}）· 本页为启动时刻快照，刷新不会更新</div>
+
+<div class="sec">
+<div class="hd"><span>出口环境</span>${healthBadge}</div>
+<div class="row"><span class="k">出口 IP</span><span class="v">${esc(welcomeIp)}${bdg(IP_TYPE_LABEL[ipType] || ipType, ipTypeKind)}</span></div>
+<div class="row"><span class="k">运营商</span><span class="v">${esc(ispText)}</span></div>
+<div class="row"><span class="k">位置</span><span class="v">${esc(placeText)}</span></div>
+<div class="row"><span class="k">邮编</span><span class="v">${esc(zipText || '—')}${zipText ? bdg('IP 库估算', 'mute') : ''}</span></div>
+</div>
+
+<div class="sec">
+<div class="hd"><span>指纹环境</span></div>
+<div class="row"><span class="k">时区</span><span class="v">${esc(fp.timezone)}${alignBadge(autoAligned.timezone)}</span></div>
+<div class="row"><span class="k">语言</span><span class="v">${esc(fp.language)}${alignBadge(autoAligned.language)}</span></div>
+<div class="row"><span class="k">坐标</span><span class="v">${esc(coordText)}${alignBadge(autoAligned.geolocation)}</span></div>
+<div class="row"><span class="k">UA</span><span class="v">${esc(fp.userAgent)}</span></div>
+<div class="row"><span class="k">分辨率</span><span class="v">${fp.screen.width}x${fp.screen.height} @ ${esc(dprText)}x</span></div>
+<div class="row"><span class="k">WebRTC</span><span class="v">${esc(fp.webRtc)}</span></div>
+</div>
+
+<div class="sec">
+<div class="hd"><span>体检结论</span><span>${esc(layerText)}</span></div>
+${warnItems.length
+    ? '<div class="warns">' + warnItems.map((r) => '⚠ ' + esc(r.area) + '：' + esc(r.msg)).join('<br>') + '</div>'
+    : '<div class="row"><span class="k">结果</span><span class="v">全部通过，无警告</span></div>'}
+</div>
+
+<div class="tip">邮编来自出口 IP 地理库的估算（交换机/城市级），只可作为「环境是否自洽」的参考，不能替代账单地址的真实投递邮编。在地址栏输入任意网址即可开始浏览。窗口由本机 Chromium 独立弹出（不是网页内嵌）；如未看到窗口，请检查是否被最小化或在其他桌面。</div>
 </div></body></html>`;
   const welcomeUrl = 'data:text/html;charset=utf-8,' + encodeURIComponent(welcomeHtml);
 
@@ -1906,8 +2065,24 @@ function startZombieKiller(intervalMs) {
   }, intervalMs || 5 * 60 * 1000); // 默认 5 分钟
 }
 
+// C217：读取最近一次启动体检报告（launch 路由回传用）。
+// 纯只读访问器，不触发任何探测、不改变启动语义；未启动过返回 null。
+function getLastIntegrity(profileId) {
+  return lastIntegrityReports.get(profileId) || null;
+}
+
+// C218：读取最近一次启动摘要（出口 + 自动对齐结果）。
+// 同为只读访问器；未启动过 / 本次拿不到出口地理 ⇒ null（前端不虚构正向提示）。
+function getLastLaunchSummary(profileId) {
+  return lastLaunchSummaries.get(profileId) || null;
+}
+
 module.exports = {
   launch, getSession, isRunning, runtimeSnapshots, getPage, close, closeAll, screenshot, navigate,
+  getLastIntegrity, // C217：启动瞬间的体检结论（含 IP 质量）回传前端
+  getLastLaunchSummary, // C218：启动摘要（出口 IP/类型/运营商 + 自动对齐项）
+  // C218：暴露纯函数供守护测试直接断言「自动对齐」判定口径
+  launchSummaryOf,
   // PHASE 17-A：测试专用 session 注入接缝（生产路径零调用，见函数注释）
   __setSessionForTest,
   cleanupOrphanedChromium, startZombieKiller, setupRoutes, isVerificationHost,

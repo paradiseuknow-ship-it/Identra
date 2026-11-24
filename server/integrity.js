@@ -215,6 +215,30 @@ function runIntegrityCheck(profile, opts = {}) {
     }
   }
 
+  // 8) 出口 IP 接入类型（C217）：机房 / 代理池是支付与注册类站点的**一级**风控信号。
+  //    2026-11-24 实证：Google 机房 IP（74.125.208.x）在 Stripe/OpenPay 上一律
+  //    ERT17 + [UCF18] Your card was declined；换成 Orange/Vodafone 住宅宽带后同一张卡通过。
+  //    设计约束：只消费调用方已注入的 ipGeo 字段（纯同步，不新增网络）；字段缺失
+  //    （旧缓存 / ipapi.co 兜底源）保持 OK note —— 不误报，也不改变既有 pass/status 语义。
+  {
+    const geo = opts.ipGeo || null;
+    if (geo) {
+      const asPart = geo.asn ? String(geo.asn).split(/\s+/)[0] : '';
+      const who = String(geo.isp || geo.org || '未知运营商') + (asPart ? ' / ' + asPart : '');
+      if (geo.ipType === 'datacenter') {
+        warn('network', `出口 IP 属于数据中心/机房：${who} —— 支付/注册类站点（Stripe Radar、OpenPay 等）通常直接拒付，建议更换住宅宽带 IP`);
+      } else if (geo.ipType === 'proxy') {
+        warn('network', `出口 IP 被地理库标记为代理/VPN/Tor：${who} —— 高风险，支付类站点常直接拦截`);
+      } else if (geo.ipType === 'mobile') {
+        ok('network', `出口 IP 为移动网络：${who}（可用，但移动出口常被多用户共享）`);
+      } else if (geo.ipType === 'residential') {
+        ok('network', `出口 IP 为住宅宽带：${who}`);
+      } else {
+        note('network', true, '出口 IP 接入类型未知（地理库未返回 hosting/proxy 标记），跳过 IP 质量判定');
+      }
+    }
+  }
+
   // proxy 有效性：保存代理必须能在代理库中找到；内联代理必须有 server(host:port) 或 host/port。
   // 兼容系统两种存储：server 带 scheme（socks5://h:p）与不带（h:p）。
   const parseServer = (s) => {

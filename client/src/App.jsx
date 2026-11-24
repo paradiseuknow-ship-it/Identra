@@ -24,6 +24,38 @@ import NewTaskModal from './components/NewTaskModal';
 import { useLocale, t, tFn } from './lib/i18n';
 import { IconLogo, IconOverview, IconTasks, IconRuns, IconWindow, IconAI, IconClock, IconLayers, IconPulse, IconMemory, IconGlobe, IconShield, IconSettings, IconPlus } from './ui/icons';
 
+// —— C218：启动成功后的正向回执 ——
+// 背景：环境健康时此前只弹一句「已启动」，用户无法确认启动时的体检与「基于 IP 的自动对齐」
+// 是否真的执行过（负向告警有、正向确认无 ⇒ 不可观测）。这里把后端 launchSummary 翻译成
+// 两行提示：出口是谁 + 对齐了什么。
+// 口径：ipType 只做**展示标签**映射，判定完全在后端（launchSummaryOf 已按「意图 mode +
+// 结果内容等价」双条件判定）；前端不推断、不猜测，字段缺失一律退回中性文案。
+const IP_TYPE_LABEL = {
+  residential: '住宅宽带',
+  mobile: '移动网络',
+  datacenter: '数据中心/机房',
+  proxy: '代理/VPN',
+  unknown: '接入类型未知',
+};
+
+// 返回 { msg, detail } —— 首行「体检通过 · 类型 (运营商 / 国家) · IP」，次行对齐结果。
+// 拿不到出口 IP 时返回 null（调用方退回原有「已启动」提示，绝不虚构体检结论）。
+function buildLaunchToast(summary) {
+  if (!summary || !summary.ip) return null;
+  const typeLabel = IP_TYPE_LABEL[summary.ipType] || IP_TYPE_LABEL.unknown;
+  const who = [summary.isp, summary.countryCode || summary.country].filter(Boolean).join(' / ');
+  const msg = '✅ 环境体检通过 · ' + typeLabel + (who ? ' (' + who + ')' : '') + ' · ' + summary.ip;
+  const a = summary.autoAligned || {};
+  const parts = [];
+  if (a.timezone) parts.push('时区 ' + a.timezone);
+  if (a.language) parts.push('语言 ' + a.language);
+  if (a.geolocation) parts.push('坐标已同步');
+  const detail = parts.length
+    ? '已自动优化对齐：' + parts.join(' | ')
+    : '使用手动配置参数（已通过一致性校验）';
+  return { msg, detail };
+}
+
 // —— 导航信息架构（C86 AI Workspace 壳层 + C93 PREMIUM REFINEMENT）——
 // 四分组：WORKSPACE / AUTOMATION / INSIGHTS / SYSTEM。
 // tab key 全部保持与后端无关的历史 key（panels 数据面零改动）；
@@ -177,9 +209,22 @@ export default function App() {
   const launch = async (id) => {
     try {
       const r = await api.launch(id);
-      // C192：代理改过之后点启动，服务端会自动重建会话应用新代理 —— 必须说清楚，
-      // 否则用户仍以为"要手动停止再启动才生效"。
-      notify(r && r.proxySwitched ? '代理已变更，已自动重启并应用新代理' : '已启动');
+      // C217：启动瞬间回传的体检结论 —— 机房 IP / 代理池出口是支付被拒（ERT17 / UCF18）的
+      // 直接原因，必须在启动那一刻就说清楚，而不是只沉在服务端日志里等用户去点「环境体检」。
+      const bad = ((r && r.envHealth && r.envHealth.results) || []).filter((x) => !x.ok);
+      if (r && r.envHealth && !r.envHealth.pass && bad.length) {
+        const ipIssue = bad.find((x) => /数据中心\/机房|代理\/VPN\/Tor/.test(x.msg));
+        notify('已启动，但环境体检有 ' + bad.length + ' 项警告：' + (ipIssue || bad[0]).msg, false);
+      } else {
+        // C218：健康环境给正向回执（绿色，5 秒，可手动关闭）——两行：出口身份 + 对齐结果。
+        // 拿不到摘要（未配代理/地理解析失败/旧缓存无类型）时退回原有「已启动」，不虚构。
+        const okToast = buildLaunchToast(r && r.launchSummary);
+        if (okToast) toastBus.emit(okToast.msg, true, { detail: okToast.detail, durationMs: 5000 });
+        else notify('已启动');
+        // C192：代理改过之后点启动，服务端会自动重建会话应用新代理 —— 必须说清楚，
+        // 否则用户仍以为"要手动停止再启动才生效"。（与上面的体检回执并存，不互相覆盖）
+        if (r && r.proxySwitched) notify('代理已变更，已自动重启并应用新代理');
+      }
       await loadProfiles();
     }
     catch (e) { notify(e.message, false); }

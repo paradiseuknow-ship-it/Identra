@@ -19,13 +19,21 @@ export function createToastBus({ dedupeWindowMs = 800, nowFn = () => Date.now() 
   let lastMsg = null;
   let lastAt = -Infinity;
 
-  const emit = (msg, ok = true) => {
+  // C218：opts 为可选扩展（detail 第二行 / durationMs 本条停留时长）。
+  // 旧调用 emit(msg, ok) 语义零变化——detail 缺省空串、durationMs 缺省 null（宿主取全局默认）。
+  const emit = (msg, ok = true, opts = {}) => {
     const now = nowFn();
     // 去重：同一消息在去重窗口内重复触发（如轮询错误风暴）只广播一次
     if (msg === lastMsg && now - lastAt < dedupeWindowMs) return null;
     lastMsg = msg;
     lastAt = now;
-    const item = { id: ++seq, msg, ok };
+    const item = {
+      id: ++seq,
+      msg,
+      ok,
+      detail: opts && typeof opts.detail === 'string' ? opts.detail : '',
+      durationMs: opts && Number.isFinite(opts.durationMs) ? opts.durationMs : null,
+    };
     for (const l of listeners) {
       try { l(item); } catch { /* 单个订阅者异常不影响其他订阅者 */ }
     }
@@ -45,6 +53,6 @@ export function createToastBus({ dedupeWindowMs = 800, nowFn = () => Date.now() 
 // 全局单例：任何组件可直接 import 使用，无需 props 透传
 export const toastBus = createToastBus();
 export const toast = {
-  ok: (msg) => toastBus.emit(msg, true),
-  err: (msg) => toastBus.emit(msg, false),
+  ok: (msg, opts) => toastBus.emit(msg, true, opts),
+  err: (msg, opts) => toastBus.emit(msg, false, opts),
 };

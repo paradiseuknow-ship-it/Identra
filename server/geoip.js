@@ -40,6 +40,22 @@ function fetchJson(url) {
   });
 }
 
+// C217：出口 IP 的接入类型判定 —— 「这个 IP 能不能拿去支付/注册」最有效的一级信号。
+// ip-api 免费版直接返回 hosting / proxy / mobile 三个布尔；实测（2026-11-24）：
+// 机房 IP（Google 74.125.208.x）在 Stripe/OpenPay 上一律 ERT17 + UCF18 拒付，
+// 换成住宅宽带（Orange/Vodafone）后同一张卡可通过。故把这三个标记归一化成一维
+// ipType 供体检消费，避免每个消费方各自解释三个布尔。
+// 优先级：hosting > proxy > mobile > residential（机房同时被标 proxy 时按更严重的机房算）。
+function classifyIpType(d) {
+  if (!d) return 'unknown';
+  if (d.hosting === true) return 'datacenter';
+  if (d.proxy === true) return 'proxy';
+  if (d.mobile === true) return 'mobile';
+  // 明确收到「非机房且非代理」才判住宅；字段缺失一律 unknown（不猜，避免误报高质量）。
+  if (d.hosting === false && d.proxy === false) return 'residential';
+  return 'unknown';
+}
+
 function normalizeIpApi(d) {
   const lang = countryToLanguage(d.countryCode);
   return {
@@ -56,6 +72,12 @@ function normalizeIpApi(d) {
     language: lang,
     isp: d.isp,
     org: d.org,
+    asn: d.as || null,
+    asName: d.asname || null,
+    ipType: classifyIpType(d),
+    isHosting: d.hosting === true,
+    isProxy: d.proxy === true,
+    isMobile: d.mobile === true,
   };
 }
 
@@ -86,13 +108,23 @@ function normalizeIpapiCo(d) {
     language: lang,
     isp: d.org,
     org: d.org,
+    // C217：ipapi.co 兜底源不提供 hosting/proxy/mobile 标记 ⇒ 明确 unknown，
+    // 与 normalizeIpApi 保持同一字段形状（消费方无需判断字段是否存在）。
+    asn: d.asn || null,
+    asName: null,
+    ipType: 'unknown',
+    isHosting: null,
+    isProxy: null,
+    isMobile: null,
   };
 }
 
 async function lookupIp(ip) {
   // 1) ip-api.com（免费，限非商业/低速）
   try {
-    const data = await fetchJson(`http://ip-api.com/json/${ip}?fields=status,message,country,countryCode,region,regionName,city,zip,lat,lon,timezone,offset,isp,org,as,query`);
+    // C217：追加 asname/hosting/proxy/mobile —— ip-api 免费版即支持，无需付费 Key。
+    // 这三个布尔是 IP 质量判定（机房/代理/移动/住宅）的唯一来源，缺了就只能盲猜。
+    const data = await fetchJson(`http://ip-api.com/json/${ip}?fields=status,message,country,countryCode,region,regionName,city,zip,lat,lon,timezone,offset,isp,org,as,asname,hosting,proxy,mobile,query`);
     if (data && data.status === 'success') return normalizeIpApi(data);
   } catch (e) {}
 
@@ -105,4 +137,4 @@ async function lookupIp(ip) {
   return null;
 }
 
-module.exports = { lookupIp, countryToLanguage, COUNTRY_LANG };
+module.exports = { lookupIp, countryToLanguage, COUNTRY_LANG, classifyIpType };

@@ -870,8 +870,20 @@ browserRouter.post('/browser/:id/launch', async (req, res) => {
     // C192：本次启动是否因代理配置变更而自动重建过 —— 必须回传，否则用户无法分辨
     // 「用了新代理」还是「仍卡在旧代理的错误页」。
     const proxySwitched = browserManager.consumeProxyRelaunched(p.id);
-    auditReq(req, 'browser.launch', 'profile', p.id, { name: p.name, proxySwitched });
-    res.json({ ok: true, running: true, proxySwitched });
+    // C217：回传启动瞬间的体检结论（含 IP 质量：机房/代理/住宅宽带）。
+    // 只读附加字段，不阻断启动、不改变任何既有响应字段语义；前端据此在启动后即时提示。
+    const envHealth = browserManager.getLastIntegrity(p.id);
+    // C218：回传启动摘要（实际出口 + 基于 IP 的自动对齐结果）。环境健康时前端据此给出
+    // 正向回执「体检通过 · 住宅宽带 (Orange / FR) · <ip>」+「已自动优化对齐：…」，
+    // 让用户能确认体检与对齐真的执行过。只读附加字段，未启动/无出口信息时为 null。
+    const launchSummary = browserManager.getLastLaunchSummary(p.id);
+    auditReq(req, 'browser.launch', 'profile', p.id, {
+      name: p.name,
+      proxySwitched,
+      envStatus: envHealth ? envHealth.status : null,
+      ipType: launchSummary ? launchSummary.ipType : null,
+    });
+    res.json({ ok: true, running: true, proxySwitched, envHealth, launchSummary });
   } catch (e) {
     res.status(500).json({ ok: false, error: String(e.message || e).slice(0, 300) });
   }
