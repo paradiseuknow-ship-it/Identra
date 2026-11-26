@@ -17,24 +17,93 @@ Cookie 写进 profile 目录。
 ```
 tools/cookie_warmup/
 ├── requirements.txt   依赖
-├── config.py          ★ 全部配置（接入方式 / 端口 / 行为参数 / 站点语区）
+├── config.py          ★ 运行参数（接入方式 / 端口 / 停留与滚动区间 / 成熟阈值）
+├── sites_config.json  ★ 站点池（按国家分组，加国家只改这个文件，不碰代码）
 ├── adapters.py        指纹浏览器适配层（identra / adspower / bitbrowser / custom）
 ├── browser.py         CDP 接管（connect_over_cdp）+ 指纹自检
 ├── human.py           拟人化原语（贝塞尔轨迹 / 滚轮 / 按压 / 微动 / 停顿）
-├── consent.py         Cookie 同意弹窗（CMP）处理
-├── sites.py           高权重站点池（可按语区分组，支持外部 sites.json 覆盖）
-├── warmup.py          单站浏览编排（打开→同意→阅读→滚动→点站内链接）
-├── main.py            ★ 入口（启动→接管→浏览→报告→清理）
+├── consent.py         Cookie 同意弹窗（CMP）处理（多语言按钮）
+├── sites.py           站点池加载 / 国家识别 / 成熟判定 / 抽样
+├── warmup.py          单站浏览编排（打开→同意→阅读→滚动→点站内链接→补足停留）
+├── main.py            ★ 入口（启动→接管→判成熟→浏览→报告→清理）
 └── logs/              运行报告（JSON）与可选截图
 ```
 
+## 智能跳过：环境已成熟就不再折腾（C222）
+
+接管浏览器后、访问**任何网站之前**，先数一遍当前 profile 的 Cookie 总数与覆盖域名数：
+
+```
+总数 >= 100  且  域名数 >= 30     ⇒ 判定为成熟活跃环境，直接结束
+```
+
+输出：
+
+```
+✅ 当前环境已有足够 Cookie（当前总数：218 个，域名：67 个），无需重复预热，已自动跳过
+   如需强制预热（环境重置 / 长期闲置唤醒）：加 --force
+```
+
+为什么必须**两个条件同时满足**：只看 Cookie 数会被「单个站点写几百条 cookie」骗过 ——
+那种环境走出这个站就是一张白纸。域名数才代表跨站广度。
+
+阈值写在 `sites_config.json` 的 `matureCheck`，改阈值不用改代码：
+
+```json
+"matureCheck": { "cookies": 100, "domains": 30 }
+```
+
+跳过时：不打开任何站点、不写 Cookie、结果页显示「环境已成熟 · 无需重复预热」（不显示 0/0 站成功，
+也不显示 Cookie 净增 —— 因为什么都没变），前端 Toast 是绿色的 ✅。
+
+要强制跑一轮：命令行 `--force`，或接口 body 带 `{"force": true}`。
+
+## 按出口 IP 自动匹配本土站点池（C222）
+
+站点池在 `sites_config.json` 里按国家码分组，脚本读取当前环境的出口 `countryCode` 自动命中：
+
+| 国家 | 站点数 | 分类 | 说明 |
+|---|---|---|---|
+| DE 德国 | 15 | news 7 / shop 5 / tool 3 | Spiegel、Zeit、FAZ、Heise、Amazon.de、Otto、Idealo… |
+| FR 法国 | 15 | news 7 / shop 5 / tool 3 | Le Monde、Le Figaro、Frandroid、Amazon.fr、Cdiscount… |
+| US 美国 | 17 | news 7 / shop 6 / tool 4 | NYT、CNN、Reuters、Amazon.com、Walmart、Reddit… |
+| IT 意大利 | 14 | news 6 / shop 5 / tool 3 | Corriere、Repubblica、Amazon.it、Subito… |
+| GLOBAL 兜底 | 8 | news 3 / shop 2 / tool 3 | 未配置的国家回退到这里（也用于 `--locale intl`）；补了 eBay / Booking.com 才能保证三类别齐全 |
+
+加一个 GB / ES / JP 只需要在 `countries` 下加一个键：
+
+```json
+"GB": { "label": "英国", "language": "en", "sites": [
+  { "name": "BBC", "url": "https://www.bbc.co.uk/", "category": "news", "weight": 1.3, "expect_consent": true }
+] }
+```
+
+`category` 参与抽样（保证新闻 / 电商生活 / 知识工具各来一个），`weight` 是相对权重，
+`expect_consent` 只影响「没点到同意」是否记为异常。
+
+## 每轮都不重样：抽样与拟人化（C222）
+
+- **每轮抽 3~4 站**：先把池按类别分组，按打乱后的类别顺序各取一个（加权随机），
+  不足再全池加权补，最后整体打乱 ⇒ 三个类别都覆盖，且每个环境的访问序列不重合。
+- **多语言 Cookie 同意**：`Accept all` / `Agree` / `Alle akzeptieren` / `Akzeptieren` /
+  `Tout accepter` / `Accepter` / `Accetta tutto` / `Accetto`（`^agree$` 这类带锚点，
+  避免误点「Agree to terms of service」）。
+- **每站停留 30~60 秒**，且**不是开头一次性 sleep**：记目标时长，动作做完后用
+  「分段停顿 + 50% 概率再滚一轮」补足 —— 「打开就不动」是最容易识别的机器人特征。
+- **随机滚动 2~4 轮**（220~620px/轮，25% 概率回滚）、**随机点开 1~2 篇站内普通页**
+  （排除登录 / 注册 / 下载 / 外部跳转 / 退出类链接）。
+
+行为区间都在 `config.py`：`SITES_PER_RUN = (3, 4)`、`SITE_STAY_SECONDS = (30.0, 60.0)`、
+`SCROLL_ROUNDS = (2, 4)`。
+
 ## 自动运行（C221，默认开启）
 
-在控制台点「启动」时，服务端会自动挑一个空闲 CDP 端口、启动环境、然后**在后台**跑这个脚本（默认 3 个站点），你不需要打开终端。
+在控制台点「启动」时，服务端会自动挑一个空闲 CDP 端口、启动环境、然后**在后台**跑这个脚本（默认 3~4 个站点），你不需要打开终端。
 
 - **进行中**：浏览器里会多出一个正在浏览的标签；控制台提示「已在后台开始养 Cookie，完成后提示」。
 - **完成**：浏览器自动前置一个结果页（站点明细 / Cookie 净增 / 新增域名 / 指纹自检），控制台右上角同时给绿色回执
   `✅ Cookie 预热完成 · 3/3 站` + `Cookie 188 → 201（+13）｜新增域名 3 个`，8 秒后自动消失，可手动关闭。
+- **环境已成熟**（C222）：结果页显示「✅ 环境已成熟 · 无需重复预热」，Toast 绿色，绿色一行 6 秒消失。
 - **失败 / 跳过**：同样有回执（红色 + 具体原因），浏览器里也会打开结果页说明哪一站为什么没成。
 
 开关与查询：
@@ -45,7 +114,8 @@ tools/cookie_warmup/
 | 全局停用 | 环境变量 `FPB_WARMUP_AUTO=0` |
 | 查进度 | `GET /api/browser/:id/warmup` |
 | 手动再跑一轮 | `POST /api/browser/:id/warmup`（body 可带 `{"sites":5}`） |
-| 取消 | `POST /api/browser/:id/warmup/cancel` |
+| 忽略成熟判定强制跑 | `POST /api/browser/:id/warmup`，body 带 `{"force":true}` |
+| 取消 | `POST /api/browser/:id/warmup/cancel`（已审计 `warmup.cancel`） |
 
 边界（都实测过，别猜）：
 
@@ -68,7 +138,11 @@ pip install -r requirements.txt
 
 ```bash
 # 默认：读 config.py（Identra / 127.0.0.1:8787 / PROFILE_ID / CDP 9333）
+# 环境已成熟（Cookie>=100 且域名>=30）会自动跳过，不访问任何网站
 python main.py
+
+# 强制跑一轮（环境重置后 / 长期闲置唤醒 / 想再补点跨站 Cookie）
+python main.py --force
 
 # 指定环境与站数
 python main.py --profile p_mwxfm18pvqub --sites 4
@@ -76,12 +150,19 @@ python main.py --profile p_mwxfm18pvqub --sites 4
 # 结束后关闭浏览器（默认保持打开）
 python main.py --close-after
 
-# 只跑国际站 / 可复现调试
+# 指定国家池（默认按出口 IP 的 countryCode 自动选；intl = GLOBAL 兜底池）
+python main.py --locale DE
 python main.py --locale intl --seed 42
+
+# 用自带的站点清单覆盖（一行一个 URL，# 开头为注释）
+python main.py --force --custom-sites my_sites.txt
 ```
 
 常用参数：`--adapter` `--api-url` `--profile` `--cdp-port` `--sites` `--locale`
-`--keep-open/--close-after` `--shot` `--seed` `--custom-sites`。
+`--force` `--keep-open/--close-after` `--shot` `--seed` `--custom-sites`。
+
+`--locale` 接受 `auto`（默认，按出口 IP）/ 国家码（`DE` `FR` `US` `IT` `GLOBAL`）/
+`de`（德语区，同 DE）/ `intl`（同 GLOBAL）/ `all`（全池随机）。
 
 ## 适配不同的指纹浏览器
 
@@ -117,24 +198,30 @@ CUSTOM_WS_JSON_PATH = "data.ws.puppeteer"
 | 鼠标 | 曲线、加减速、落点有偏移 | 瞬移到元素中心 | 二次贝塞尔 + smoothstep 缓动，20~46 个插值点，每点 4~22ms |
 | 点击 | 按压 60~120ms | `element.click()` 瞬时 | `mouse.down` → 45~130ms → `mouse.up` |
 | 滚动 | 连续小滚轮，偶尔回滚 | 一次 `scrollTo(bottom)` | `mouse.wheel` 3~6 轮，220~620px/轮，25% 概率回滚 |
-| 停留 | 3~8s，且手会微动 | `sleep(5)` 固定 | 区间随机停顿，期间插入 1~4 次手部微动 |
+| 停留 | 30~60s，且手会微动 | `sleep(5)` 固定 | 目标时长 30~60s 随机；动作做完后「分段停顿 + 偶尔再滚一轮」补足 |
 | 路径 | 首页→点进二级页→返回 | 只停在首页 | 随机点 1~2 个**同站**普通链接，读完返回 |
 
 站点侧还会做两件必要的「业务」动作：
 - **点掉 Cookie 同意**（OneTrust / Didomi / Sourcepoint / Cookiebot / Usercentrics 等，
-  含德法西意荷多语言文本）。欧盟站不点同意，非必要 cookie **一个都不会写** —— 这是
-  欧洲出口环境最容易踩空的一步。
-- 站点选择按出口国家自动切语区（德国环境优先德系站），让轨迹与环境自洽。
+  含德/法/意/西/荷多语言文本，见 `consent.py`）。欧盟站不点同意，非必要 cookie
+  **一个都不会写** —— 这是欧洲出口环境最容易踩空的一步。
+- **站点按出口 IP 的国家自动切池**（德国出口走 DE 15 站、法国走 FR…），
+  未配置的国家回退 GLOBAL 池，让轨迹与环境自洽。
 
 ## 输出
 
 - 控制台：每站的用时 / 滚动 / 点击 / 是否点到同意 / cookie 与域名增量，以及
   「指纹自检：接管前后是否漂移」（应始终一致）。
 - `logs/warmup_<时间戳>.json`：完整报告（环境状态、逐站明细、新增域名列表）。
+  关键字段：`country`（实际使用的池）/ `countryRequested`（请求的）/ `matureCheck`
+  （当时 Cookie 数、域名数、阈值、是否成熟）/ `skippedMature`（是否因成熟跳过）/ `force`。
 - `--shot` 时 `logs/shot_*.png`。
 
 ## 常见问题
 
+- **明明点的是「预热」，结果说「环境已成熟，已自动跳过」**：这是 C222 的防重复逻辑，
+  当前环境 Cookie ≥ 100 且域名 ≥ 30。要真的跑一轮就加 `--force`（或接口 body `{"force":true}`）。
+- **想让它每次都跑，不看阈值**：把 `sites_config.json` 的 `matureCheck` 调高，或调用时恒带 `force`。
 - **连接被拒 / ECONNREFUSED**：CDP 端口没开或已被占用。Identra 用 `--cdp-port` 触发重建；
   AdsPower / 比特无需端口，检查返回的 ws 是否为空。
 - **Cookie 没增加**：先看报告里 `consent` 是否为 true。欧盟站未同意时几乎不写 cookie。

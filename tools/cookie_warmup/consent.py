@@ -67,6 +67,9 @@ TEXT_PATTERNS: List[str] = [
     r"i accept",
     r"allow all",
     r"agree to all",
+    # C222：美式站常见按钮就是单一 "Agree"——用锚点限定，避免点中「Agree to terms」
+    # 这种会跳到条款页的链接。
+    r"^agree$",
     r"^(got it|ok)$",
     # 德语
     r"alle akzeptieren",
@@ -77,9 +80,13 @@ TEXT_PATTERNS: List[str] = [
     r"alle zulassen",
     # 法语 / 西语 / 意语 / 荷语
     r"tout accepter",
+    r"accepter tout",
+    r"^accepter$",
     r"j'accepte",
     r"aceptar todo",
     r"accetta tutto",
+    r"accetto tutti",
+    r"^accetto$",
     r"alles accepteren",
     # 中文
     r"全部接受",

@@ -204,6 +204,9 @@ def browse_site(page, context, site) -> SiteOutcome:
     """浏览单个站点。任何异常都在本层转成 ok=False，绝不向上抛（保证整体不中断）。"""
     outcome = SiteOutcome(name=site.name, url=site.url, group=site.group)
     started = time.time()
+    # C222：本站在目标停留时长（30~60s）。先定目标、动作做完再补足，
+    # 而不是开头一次性 sleep —— 「打开页面就不动 20 秒」是最容易被判机器人的形态。
+    target_stay = random.uniform(*cfg.SITE_STAY_SECONDS)
 
     before = cookie_snapshot(context)
     outcome.cookies_before = before["total"]
@@ -263,6 +266,19 @@ def browse_site(page, context, site) -> SiteOutcome:
         # 点完回到首页后再滚一点，像人一样继续浏览
         outcome.scrolls += human.human_scroll(page, rounds=random.randint(1, 3))
         human.human_pause(page, 1.0, 3.0)
+
+    # ⑥ 补足「目标停留时长」（C222：每站 30~60 秒）。
+    #    用「分段停顿 + 偶尔再滚一轮」把剩余时间消化掉 —— 时间由真实动作填充，
+    #    比一次性 sleep 更接近人；已经超时（站点慢 / 点击多）就不再补。
+    remain = target_stay - (time.time() - started)
+    while remain > 1.5:
+        chunk = min(remain, random.uniform(4.0, 12.0))
+        human.human_pause(page, chunk * 0.55, chunk)
+        if random.random() < 0.5:
+            outcome.scrolls += human.human_scroll(page, rounds=1)
+        remain = target_stay - (time.time() - started)
+    if remain < -5:
+        outcome.notes.append(f"停留 {time.time() - started:.0f}s 超目标 {target_stay:.0f}s")
 
     human.human_pause(page, *cfg.PAUSE_BEFORE_LEAVE)
 

@@ -1,0 +1,126 @@
+{
+  "version": 1,
+  "note": "国家 → 高权重本土站点池。category 三分类用于『每轮尽量覆盖 1 新闻 + 1 电商/生活 + 1 知识/工具』。新增国家只需在 countries 里加一个 key（如 GB/ES/JP），无需改代码。",
+  "matureCheck": {
+    "cookies": 100,
+    "domains": 30
+  },
+  "categories": {
+    "news": "新闻/门户",
+    "shop": "电商/生活",
+    "tool": "知识/工具"
+  },
+  "countries": {
+    "DE": {
+      "label": "德国",
+      "language": "de",
+      "sites": [
+        { "name": "DIE ZEIT", "url": "https://www.zeit.de/index", "category": "news", "weight": 1.2, "expect_consent": true },
+        { "name": "DER SPIEGEL", "url": "https://www.spiegel.de/", "category": "news", "weight": 1.3, "expect_consent": true },
+        { "name": "BILD", "url": "https://www.bild.de/", "category": "news", "weight": 1.1, "expect_consent": true },
+        { "name": "WELT", "url": "https://www.welt.de/", "category": "news", "weight": 1.0, "expect_consent": true },
+        { "name": "Süddeutsche", "url": "https://www.sueddeutsche.de/", "category": "news", "weight": 1.0, "expect_consent": true },
+        { "name": "tagesschau", "url": "https://www.tagesschau.de/", "category": "news", "weight": 1.0, "expect_consent": true },
+        { "name": "FOCUS", "url": "https://www.focus.de/", "category": "news", "weight": 0.9, "expect_consent": true },
+
+        { "name": "Amazon (DE)", "url": "https://www.amazon.de/", "category": "shop", "weight": 1.0, "expect_consent": true, "note": "反爬较强，Roboter-Check 属预期" },
+        { "name": "OTTO", "url": "https://www.otto.de/", "category": "shop", "weight": 0.9, "expect_consent": true },
+        { "name": "idealo", "url": "https://www.idealo.de/", "category": "shop", "weight": 0.8, "expect_consent": true },
+        { "name": "Kleinanzeigen", "url": "https://www.kleinanzeigen.de/", "category": "shop", "weight": 0.9, "expect_consent": true },
+        { "name": "ImmoScout24", "url": "https://www.immobilienscout24.de/", "category": "shop", "weight": 0.7, "expect_consent": true },
+
+        { "name": "Wikipedia (DE)", "url": "https://de.wikipedia.org/wiki/Wikipedia:Hauptseite", "category": "tool", "weight": 1.4 },
+        { "name": "wetter.com", "url": "https://www.wetter.com/", "category": "tool", "weight": 0.9, "expect_consent": true },
+        { "name": "bahn.de", "url": "https://www.bahn.de/", "category": "tool", "weight": 0.8, "expect_consent": true }
+      ]
+    },
+
+    "FR": {
+      "label": "法国",
+      "language": "fr",
+      "sites": [
+        { "name": "Le Monde", "url": "https://www.lemonde.fr/", "category": "news", "weight": 1.3, "expect_consent": true },
+        { "name": "Le Figaro", "url": "https://www.lefigaro.fr/", "category": "news", "weight": 1.2, "expect_consent": true },
+        { "name": "20 Minutes", "url": "https://www.20minutes.fr/", "category": "news", "weight": 1.0, "expect_consent": true },
+        { "name": "franceinfo", "url": "https://www.francetvinfo.fr/", "category": "news", "weight": 1.0, "expect_consent": true },
+        { "name": "BFMTV", "url": "https://www.bfmtv.com/", "category": "news", "weight": 0.9, "expect_consent": true },
+        { "name": "Ouest-France", "url": "https://www.ouest-france.fr/", "category": "news", "weight": 0.9, "expect_consent": true },
+        { "name": "Libération", "url": "https://www.liberation.fr/", "category": "news", "weight": 0.8, "expect_consent": true },
+
+        { "name": "Amazon (FR)", "url": "https://www.amazon.fr/", "category": "shop", "weight": 1.0, "expect_consent": true },
+        { "name": "leboncoin", "url": "https://www.leboncoin.fr/", "category": "shop", "weight": 1.0, "expect_consent": true },
+        { "name": "Fnac", "url": "https://www.fnac.com/", "category": "shop", "weight": 0.8, "expect_consent": true },
+        { "name": "Cdiscount", "url": "https://www.cdiscount.com/", "category": "shop", "weight": 0.8, "expect_consent": true },
+        { "name": "Doctolib", "url": "https://www.doctolib.fr/", "category": "shop", "weight": 0.7, "expect_consent": true },
+
+        { "name": "Wikipédia (FR)", "url": "https://fr.wikipedia.org/wiki/Wikip%C3%A9dia:Accueil_principal", "category": "tool", "weight": 1.4 },
+        { "name": "Météo-France", "url": "https://meteofrance.com/", "category": "tool", "weight": 0.8, "expect_consent": true },
+        { "name": "SNCF Connect", "url": "https://www.sncf-connect.com/", "category": "tool", "weight": 0.8, "expect_consent": true }
+      ]
+    },
+
+    "US": {
+      "label": "美国",
+      "language": "en",
+      "sites": [
+        { "name": "New York Times", "url": "https://www.nytimes.com/", "category": "news", "weight": 1.2, "expect_consent": true },
+        { "name": "CNN", "url": "https://edition.cnn.com/", "category": "news", "weight": 1.2, "expect_consent": true },
+        { "name": "USA Today", "url": "https://www.usatoday.com/", "category": "news", "weight": 1.0, "expect_consent": true },
+        { "name": "Fox News", "url": "https://www.foxnews.com/", "category": "news", "weight": 1.0, "expect_consent": true },
+        { "name": "Washington Post", "url": "https://www.washingtonpost.com/", "category": "news", "weight": 0.9, "expect_consent": true },
+        { "name": "AP News", "url": "https://apnews.com/", "category": "news", "weight": 0.9, "expect_consent": true },
+        { "name": "Reuters", "url": "https://www.reuters.com/", "category": "news", "weight": 0.9, "expect_consent": true },
+
+        { "name": "Amazon (US)", "url": "https://www.amazon.com/", "category": "shop", "weight": 1.0, "expect_consent": true, "note": "反爬较强，Robot Check 属预期" },
+        { "name": "Walmart", "url": "https://www.walmart.com/", "category": "shop", "weight": 0.9, "expect_consent": true },
+        { "name": "Target", "url": "https://www.target.com/", "category": "shop", "weight": 0.8, "expect_consent": true },
+        { "name": "eBay (US)", "url": "https://www.ebay.com/", "category": "shop", "weight": 0.9, "expect_consent": true },
+        { "name": "Zillow", "url": "https://www.zillow.com/", "category": "shop", "weight": 0.7, "expect_consent": true },
+        { "name": "Yelp", "url": "https://www.yelp.com/", "category": "shop", "weight": 0.7, "expect_consent": true },
+
+        { "name": "Wikipedia (EN)", "url": "https://en.wikipedia.org/wiki/Main_Page", "category": "tool", "weight": 1.4 },
+        { "name": "Weather.com", "url": "https://weather.com/", "category": "tool", "weight": 0.9, "expect_consent": true },
+        { "name": "ESPN", "url": "https://www.espn.com/", "category": "tool", "weight": 0.8, "expect_consent": true },
+        { "name": "IMDb", "url": "https://www.imdb.com/", "category": "tool", "weight": 0.9, "expect_consent": true }
+      ]
+    },
+
+    "IT": {
+      "label": "意大利",
+      "language": "it",
+      "sites": [
+        { "name": "Corriere della Sera", "url": "https://www.corriere.it/", "category": "news", "weight": 1.2, "expect_consent": true },
+        { "name": "la Repubblica", "url": "https://www.repubblica.it/", "category": "news", "weight": 1.2, "expect_consent": true },
+        { "name": "ANSA", "url": "https://www.ansa.it/", "category": "news", "weight": 1.0, "expect_consent": true },
+        { "name": "Il Sole 24 Ore", "url": "https://www.ilsole24ore.com/", "category": "news", "weight": 0.9, "expect_consent": true },
+        { "name": "La Gazzetta dello Sport", "url": "https://www.gazzetta.it/", "category": "news", "weight": 0.9, "expect_consent": true },
+        { "name": "TGCOM24", "url": "https://www.tgcom24.mediaset.it/", "category": "news", "weight": 0.8, "expect_consent": true },
+
+        { "name": "Amazon (IT)", "url": "https://www.amazon.it/", "category": "shop", "weight": 1.0, "expect_consent": true },
+        { "name": "Subito", "url": "https://www.subito.it/", "category": "shop", "weight": 0.9, "expect_consent": true },
+        { "name": "Zalando (IT)", "url": "https://www.zalando.it/", "category": "shop", "weight": 0.8, "expect_consent": true },
+        { "name": "Trovaprezzi", "url": "https://www.trovaprezzi.it/", "category": "shop", "weight": 0.7, "expect_consent": true },
+        { "name": "Immobiliare.it", "url": "https://www.immobiliare.it/", "category": "shop", "weight": 0.7, "expect_consent": true },
+
+        { "name": "Wikipedia (IT)", "url": "https://it.wikipedia.org/wiki/Wikipedia:Pagina_principale", "category": "tool", "weight": 1.4 },
+        { "name": "iLMeteo", "url": "https://www.ilmeteo.it/", "category": "tool", "weight": 0.8, "expect_consent": true },
+        { "name": "Trenitalia", "url": "https://www.trenitalia.com/", "category": "tool", "weight": 0.8, "expect_consent": true }
+      ]
+    },
+
+    "GLOBAL": {
+      "label": "通用兜底",
+      "language": "en",
+      "sites": [
+        { "name": "Wikipedia (EN)", "url": "https://en.wikipedia.org/wiki/Main_Page", "category": "tool", "weight": 1.4 },
+        { "name": "BBC", "url": "https://www.bbc.com/", "category": "news", "weight": 1.2, "expect_consent": true },
+        { "name": "Reuters", "url": "https://www.reuters.com/", "category": "news", "weight": 1.0, "expect_consent": true },
+        { "name": "CNN", "url": "https://edition.cnn.com/", "category": "news", "weight": 1.0, "expect_consent": true },
+        { "name": "IMDb", "url": "https://www.imdb.com/", "category": "tool", "weight": 0.9, "expect_consent": true },
+        { "name": "AccuWeather", "url": "https://www.accuweather.com/", "category": "tool", "weight": 0.8, "expect_consent": true },
+        { "name": "eBay", "url": "https://www.ebay.com/", "category": "shop", "weight": 1.0, "expect_consent": true },
+        { "name": "Booking.com", "url": "https://www.booking.com/", "category": "shop", "weight": 0.9, "expect_consent": true }
+      ]
+    }
+  }
+}

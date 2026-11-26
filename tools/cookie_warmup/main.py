@@ -24,7 +24,7 @@ import random
 import sys
 import time
 from datetime import datetime
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 import adapters
 import browser as browser_mod
@@ -58,9 +58,11 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--profile", default=cfg.PROFILE_ID, help="要预热的环境 ID")
     p.add_argument("--api-key", default=cfg.API_KEY, help="Identra token 模式下必填")
     p.add_argument("--cdp-port", type=int, default=cfg.CDP_PORT, help="Identra 用：CDP 调试端口")
-    p.add_argument("--sites", type=int, default=None, help="本轮访问站数（默认 3~5 随机）")
-    p.add_argument("--locale", default=cfg.LOCALE_GROUP, choices=["auto", "de", "intl", "all"],
-                   help="站点语区；auto=按出口国家推断")
+    p.add_argument("--sites", type=int, default=None, help="本轮访问站数（默认 3~4 随机）")
+    # C222：语区 → 国家池。旧值 de/intl/all 保留兼容（de⇒DE，intl/all⇒GLOBAL）。
+    p.add_argument("--locale", default=cfg.LOCALE_GROUP,
+                   choices=["auto", "DE", "FR", "US", "IT", "GLOBAL", "de", "intl", "all"],
+                   help="站点国家池；auto=按出口 IP 归属国家自动选（未配置的国家回退 GLOBAL）")
     p.add_argument("--custom-sites", default=None, help="自定义站点池 JSON 文件路径")
     p.add_argument("--keep-open", dest="keep_open", action="store_true", default=cfg.KEEP_BROWSER_OPEN,
                    help="结束后保持浏览器打开（默认）")
@@ -74,6 +76,10 @@ def parse_args() -> argparse.Namespace:
     # 把结论渲染成结果页与前端提示；人肉跑时不传，行为与之前完全一致。
     p.add_argument("--json-out", default=None,
                    help="额外把汇总报告写一份到这个绝对路径（供调用方程序化读取）")
+    # C222：智能跳过（环境已成熟就不再访问任何站点）。--force 用于环境重置 / 长期闲置唤醒，
+    # 或明确想再补一轮 Cookie 的场景。
+    p.add_argument("--force", action="store_true",
+                   help="忽略「Cookie/域名已达标」检查，强制执行一次预热")
     return p.parse_args()
 
 
@@ -94,15 +100,32 @@ def weighted_sample(pool: List[sites_mod.Site], k: int) -> List[sites_mod.Site]:
 
 
 def resolve_group(locale: str, launch_meta: Dict[str, Any]) -> str:
-    """auto：按环境的出口国家/语言选语区（德国出口访问德系站更自洽）。"""
-    if locale != "auto":
-        return locale
+    """auto：按环境的出口国家/语言选语区（德国出口访问德系站更自洽）。
+
+    C222：返回值改为**国家码**（DE/FR/US/IT/GLOBAL），语区概念并入国家池。
+    """
     summary = launch_meta.get("launchSummary") or {}
     cc = str(summary.get("countryCode") or "").upper()
     lang = str((summary.get("autoAligned") or {}).get("language") or "").lower()
-    if cc in ("DE", "AT", "CH") or lang.startswith("de"):
-        return "de"
-    return "intl"
+
+    explicit = str(locale or "auto").upper()
+    if explicit in ("DE", "FR", "US", "IT", "GLOBAL", "GB", "ES", "JP"):
+        return explicit
+    if explicit in ("INTL", "ALL"):     # 旧参数值：没有国家概念，统一落 GLOBAL
+        return "GLOBAL"
+    if cc:
+        return cc
+    # 没有 countryCode 时退一步看语言（有些产品只回传 language）
+    if lang.startswith("de"):
+        return "DE"
+    if lang.startswith("fr"):
+        return "FR"
+    if lang.startswith("it"):
+        return "IT"
+    if lang.startswith("en"):
+        # 英语无法区分 GB/US，交给调用方决定；这里给 GLOBAL 更安全
+        return "GLOBAL"
+    return "GLOBAL"
 
 
 def _fmt_env(meta: Dict[str, Any]) -> List[str]:
@@ -215,6 +238,13 @@ def main() -> int:
     fp_after: Dict[str, Any] = {}
     snap_before: Dict[str, Any] = {}
     snap_after: Dict[str, Any] = {}
+    # C222：成熟度判定结果 + 「是否因成熟而跳过」——报告与产品侧都靠这两个字段
+    # 区分「跑完 0 站」与「本来就该跳过」。
+    mature_check: Dict[str, Any] = {}
+    skipped_mature = False
+    # 选站只在「不跳过」的分支里发生；报告里要引用，所以先占位（None = 本次未选站）
+    country: Optional[str] = None
+    want_country: Optional[str] = None
     exit_code = 0
 
     try:
@@ -229,42 +259,75 @@ def main() -> int:
             snap_before = warmup.cookie_snapshot(ctx)
             print(f"任务前 Cookie：{snap_before['total']} 条 / {len(snap_before['domains'])} 个域名")
 
-            # ---------- 3. 选站 ----------
-            group = resolve_group(args.locale, adapter.launch_meta)
-            pool = sites_mod.load_sites(group, args.custom_sites)
-            n = args.sites if args.sites else random.randint(*cfg.SITES_PER_RUN)
-            n = max(1, min(n, len(pool)))
-            chosen = weighted_sample(pool, n)
-            print(f"语区 {group} | 本轮 {len(chosen)} 个站点：" + "、".join(s.name for s in chosen))
+            # ---------- 2.5 智能跳过：环境已成熟就不再访问任何站点（C222）----------
+            # 判定只看「已有的真实痕迹」：Cookie 总数 + 覆盖域名数。
+            # 为什么必须先判再访问：重复预热既浪费代理流量，更会因为「同一环境反复访问同一批站」
+            # 形成机械规律 —— 那是风险信号，不是收益。
+            th = sites_mod.thresholds()
+            cookie_total = snap_before["total"]
+            domain_total = len(snap_before["domains"])
+            # 判定收敛到 sites.is_mature（纯函数）：阈值与 force 语义只在一处实现，
+            # 离线断言才能对「99/100、29/30、force」这些边界给出结论。
+            verdict = sites_mod.is_mature(cookie_total, domain_total, force=bool(args.force), th=th)
+            mature = verdict["mature"]
+            mature_check = verdict
+            skipped_mature = verdict["skip"]
+            # 出口国家池在任何分支都要解析：跳过时报告也要能说明「本该走哪个池」，
+            # 否则结果页的「站点池国家」是空的，用户无法判断这次为什么没动这个环境。
+            want_country = resolve_group(args.locale, adapter.launch_meta)
+            country, pool = sites_mod.country_sites(want_country)
+            if args.custom_sites:
+                pool = sites_mod.load_sites(country, args.custom_sites)
+            if skipped_mature:
+                print(
+                    f"\n✅ 当前环境已有足够 Cookie（当前总数：{cookie_total} 个，域名：{domain_total} 个），"
+                    "无需重复预热，已自动跳过"
+                )
+                print(f"   站点池：{country}（请求 {want_country}）· 本轮 0 站，未访问任何网站")
+                print("   如需强制预热（环境重置 / 长期闲置唤醒）：加 --force")
+            else:
+                if mature and args.force:
+                    print(f"\n⚠️ 环境已成熟（{cookie_total} 条 / {domain_total} 域名），但指定了 --force ⇒ 强制执行预热")
+                # ---------- 3. 选站（出口国家池 + 三类别覆盖 + 乱序）----------
+                n = args.sites if args.sites else random.randint(*cfg.SITES_PER_RUN)
+                chosen = sites_mod.pick_sites(pool, n)
+                cat_stat = "、".join(
+                    f"{c}={sum(1 for s in chosen if s.category == c)}" for c in ("news", "shop", "tool")
+                )
+                print(f"国家池 {country}（请求 {want_country}）| 本轮 {len(chosen)} 站："
+                      + "、".join(f"{s.name}[{s.category}]" for s in chosen))
+                print(f"  类别覆盖 {cat_stat}")
+                if country != str(want_country).upper():
+                    print(f"  注：{want_country} 未配置站点池，已回退 GLOBAL")
 
-            # ---------- 4. 逐站浏览 ----------
-            for idx, site in enumerate(chosen, 1):
-                print(f"\n({idx}/{len(chosen)}) {site.name} → {site.url}")
-                t1 = time.time()
-                try:
-                    outcome = warmup.browse_site(page, ctx, site)
-                except Exception as e:  # noqa: BLE001 —— 双保险：任何意外都只影响本单
-                    outcome = warmup.SiteOutcome(name=site.name, url=site.url, group=site.group,
-                                                 ok=False, reason=f"未预期异常: {type(e).__name__}: {e}")
-                outcomes.append(outcome)
-                _print_row(outcome)
-                if args.shot and outcome.ok:
+                # ---------- 4. 逐站浏览 ----------
+                for idx, site in enumerate(chosen, 1):
+                    print(f"\n({idx}/{len(chosen)}) {site.name} → {site.url}")
+                    t1 = time.time()
                     try:
-                        path = os.path.join(cfg.LOG_DIR, f"shot_{idx:02d}_{int(t1)}.png")
-                        page.screenshot(path=path)
-                        print(f"           截图 {os.path.basename(path)}")
+                        outcome = warmup.browse_site(page, ctx, site)
+                    except Exception as e:  # noqa: BLE001 —— 双保险：任何意外都只影响本单
+                        outcome = warmup.SiteOutcome(name=site.name, url=site.url, group=site.group,
+                                                     ok=False, reason=f"未预期异常: {type(e).__name__}: {e}")
+                    outcomes.append(outcome)
+                    _print_row(outcome)
+                    if args.shot and outcome.ok:
+                        try:
+                            path = os.path.join(cfg.LOG_DIR, f"shot_{idx:02d}_{int(t1)}.png")
+                            page.screenshot(path=path)
+                            print(f"           截图 {os.path.basename(path)}")
+                        except Exception:
+                            pass
+
+                # ---------- 5. 收尾：读最终状态，关掉任务专用标签页 ----------
+                fp_after = browser_mod.fingerprint_snapshot(page)
+                snap_after = warmup.cookie_snapshot(ctx)
+                if page_created:
+                    try:
+                        page.close()
                     except Exception:
                         pass
-
-            # ---------- 5. 收尾：读最终状态，关掉任务专用标签页 ----------
-            fp_after = browser_mod.fingerprint_snapshot(page)
-            snap_after = warmup.cookie_snapshot(ctx)
-            if page_created:
-                try:
-                    page.close()
-                except Exception:
-                    pass
-            # 注意：不调用 br.close()（那会关掉用户的浏览器）
+                # 注意：不调用 br.close()（那会关掉用户的浏览器）
     except browser_mod.AttachError as e:
         print(f"\n[接管失败] {e}")
         exit_code = 2
@@ -282,19 +345,28 @@ def main() -> int:
 
     # ---------- 7. 汇总 + 报告 ----------
     ok_count = sum(1 for o in outcomes if o.ok)
+    # C222：因成熟而跳过时，after 就应当等于 before —— 否则报告会显示「Cookie 归零」，
+    # 让调用方（产品侧）误判成「环境被破坏」。
+    if skipped_mature and snap_before and not snap_after:
+        snap_after = dict(snap_before)
     drift = _fp_drift(fp_before, fp_after)
     new_cookie_total = snap_after.get("total", 0) - snap_before.get("total", 0)
     new_domains = sorted(snap_after.get("domains", set()) - snap_before.get("domains", set()))
 
     print("\n" + "=" * 92)
-    print(f"完成：{ok_count}/{len(outcomes)} 站成功")
+    if skipped_mature:
+        print(f"结果：已成熟，本次未访问任何站点（{len(outcomes)} 站）；如需强制：--force")
+    else:
+        print(f"完成：{ok_count}/{len(outcomes)} 站成功")
     if snap_after:
         print(f"Cookie：{snap_before.get('total', 0)} → {snap_after.get('total', 0)}"
               f"（净增 {new_cookie_total}）｜域名：{len(snap_before.get('domains', set()))} → "
               f"{len(snap_after.get('domains', set()))}（新域名 {len(new_domains)}）")
     if new_domains:
         print("新增域名（前 15）：" + "、".join(new_domains[:15]))
-    if drift:
+    if skipped_mature:
+        pass   # 没访问站点就不做指纹前后比对（after 本来就没采）
+    elif drift:
         print("[警告] 指纹字段在接管前后不一致（应当为空，出现即说明环境被破坏）：")
         for k, (a, b) in drift.items():
             print(f"   {k}: {a}  →  {b}")
@@ -308,6 +380,12 @@ def main() -> int:
         "profile": args.profile,
         "cdp": {"wsUrl": cdp.ws_url if cdp else None, "port": args.cdp_port},
         "localeGroup": resolve_group(args.locale, adapter.launch_meta),
+        # C222：实际使用的国家池 / 成熟度判定 / 是否因成熟而跳过
+        "country": country,
+        "countryRequested": want_country,
+        "matureCheck": mature_check,
+        "skippedMature": skipped_mature,
+        "force": bool(args.force),
         "env": adapter.launch_meta,
         "fingerprint": {"before": fp_before, "after": fp_after, "drift": drift},
         "cookies": {
@@ -341,7 +419,8 @@ def main() -> int:
         except Exception as e:
             print(f"[警告] --json-out 写入失败：{e}")
 
-    if exit_code == 0 and ok_count == 0:
+    # C222：因环境成熟而跳过是**成功**结果（0 站访问是预期的），不能算失败
+    if exit_code == 0 and ok_count == 0 and not skipped_mature:
         exit_code = 1
     return exit_code
 

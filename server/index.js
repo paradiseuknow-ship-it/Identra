@@ -931,12 +931,17 @@ browserRouter.post('/browser/:id/launch', async (req, res) => {
 // 语义：会话未开端口 ⇒ cdp:null（脚本据此决定带 cdpPort 重启），浏览器未运行 ⇒ 400。
 // 只读接口，不触发启动/重启。
 browserRouter.get('/browser/:id/cdp', async (req, res) => {
-  const p = db.getProfile(req.params.id);
-  if (!p) return res.status(404).json({ error: 'not found' });
-  if (!guardProfile(res, req.identityUser, p, 'profile:use')) return;
-  if (!browserManager.isRunning(p.id)) return res.status(400).json({ ok: false, error: '浏览器未运行' });
-  const cdp = await browserManager.describeCdp(p.id);
-  res.json({ ok: true, cdp });
+  try {
+    const p = db.getProfile(req.params.id);
+    if (!p) return res.status(404).json({ error: 'not found' });
+    if (!guardProfile(res, req.identityUser, p, 'profile:use')) return;
+    if (!browserManager.isRunning(p.id)) return res.status(400).json({ ok: false, error: '浏览器未运行' });
+    const cdp = await browserManager.describeCdp(p.id);
+    res.json({ ok: true, cdp });
+  } catch (e) {
+    // Express 4 不捕获 async 抛错 ⇒ 不接住就是请求悬挂（客户端一直转圈，日志里什么都没有）。
+    res.status(500).json({ ok: false, error: String((e && e.message) || e).slice(0, 300) });
+  }
 });
 // C221：Cookie 预热状态查询 —— 前端启动后轮询到终态才给用户最终提示。
 // 语义：从未跑过 ⇒ status='idle'（不是错误）；浏览器已关也照实回答，因为「上次预热结果」
@@ -950,27 +955,34 @@ browserRouter.get('/browser/:id/warmup', (req, res) => {
 // C221：手动再跑一轮预热（不改 profile 的自动开关）。
 // 用途：自动预热当时被判 skipped（如依赖刚装好）、或想给当前环境再补一轮 Cookie。
 browserRouter.post('/browser/:id/warmup', async (req, res) => {
-  const p = db.getProfile(req.params.id);
-  if (!p) return res.status(404).json({ error: 'not found' });
-  if (!guardProfile(res, req.identityUser, p, 'profile:use')) return;
-  if (!browserManager.isRunning(p.id)) {
-    return res.status(400).json({ ok: false, error: '浏览器未运行：预热必须接管一个已启动的环境（先启动再预热）' });
+  try {
+    const p = db.getProfile(req.params.id);
+    if (!p) return res.status(404).json({ error: 'not found' });
+    if (!guardProfile(res, req.identityUser, p, 'profile:use')) return;
+    if (!browserManager.isRunning(p.id)) {
+      return res.status(400).json({ ok: false, error: '浏览器未运行：预热必须接管一个已启动的环境（先启动再预热）' });
+    }
+    if (warmup.isRunning(p.id)) return res.json({ ok: true, warmup: warmup.status(p.id), alreadyRunning: true });
+    warmup.resetProbe(); // 用户可能刚 pip install 完依赖，手动触发时重新探测
+    const cdp = await browserManager.describeCdp(p.id);
+    if (!cdp || !cdp.port) {
+      // 端口是启动参数、无法热加 ⇒ 必须重启环境。明确拒绝，不静默失败（否则脚本会去连
+      // 一个没人监听的端口，表现成「莫名 ECONNREFUSED」）。
+      return res.status(400).json({
+        ok: false,
+        error: '当前会话未开启 CDP 调试端口，无法被接管。请先停止该环境再重新启动（自动预热会自动挑端口）',
+      });
+    }
+    // C222：force=true 时忽略「环境已成熟」检查（环境重置 / 长期闲置唤醒 / 手动补一轮）。
+    // 自动预热（launch 路径）默认不带 force —— 没必要时不该动环境。
+    const body = req.body || {};
+    const st = await warmup.start(p, { cdpPort: cdp.port, sites: body.sites, force: body.force === true });
+    auditReq(req, 'warmup.start', 'profile', p.id, { sites: body.sites || null, force: body.force === true, status: st.status });
+    res.json({ ok: true, warmup: st });
+  } catch (e) {
+    // warmup.start 会拉起 python 子进程 / 探测依赖，失败必须回 4xx/5xx JSON，不能让前端轮询空转。
+    res.status(500).json({ ok: false, error: String((e && e.message) || e).slice(0, 300) });
   }
-  if (warmup.isRunning(p.id)) return res.json({ ok: true, warmup: warmup.status(p.id), alreadyRunning: true });
-  warmup.resetProbe(); // 用户可能刚 pip install 完依赖，手动触发时重新探测
-  const cdp = await browserManager.describeCdp(p.id);
-  if (!cdp || !cdp.port) {
-    // 端口是启动参数、无法热加 ⇒ 必须重启环境。明确拒绝，不静默失败（否则脚本会去连
-    // 一个没人监听的端口，表现成「莫名 ECONNREFUSED」）。
-    return res.status(400).json({
-      ok: false,
-      error: '当前会话未开启 CDP 调试端口，无法被接管。请先停止该环境再重新启动（自动预热会自动挑端口）',
-    });
-  }
-  const sites = (req.body || {}).sites;
-  const st = await warmup.start(p, { cdpPort: cdp.port, sites });
-  auditReq(req, 'warmup.start', 'profile', p.id, { sites: sites || null, status: st.status });
-  res.json({ ok: true, warmup: st });
 });
 // C221：取消进行中的预热（只终止脚本，不动浏览器、不清已写入的 Cookie）。
 browserRouter.post('/browser/:id/warmup/cancel', (req, res) => {
@@ -978,6 +990,8 @@ browserRouter.post('/browser/:id/warmup/cancel', (req, res) => {
   if (!p) return res.status(404).json({ error: 'not found' });
   if (!guardProfile(res, req.identityUser, p, 'profile:use')) return;
   const ok = warmup.cancel(p.id);
+  // C222：取消是 mutation（会改写预热状态），必须留审计 —— 否则「谁在什么时候中断了哪个环境的预热」事后无法回答。
+  auditReq(req, 'warmup.cancel', 'profile', p.id, { cancelled: ok, status: warmup.status(p.id).status });
   res.json({ ok, warmup: warmup.status(p.id) });
 });
 browserRouter.post('/browser/:id/stop', async (req, res) => {

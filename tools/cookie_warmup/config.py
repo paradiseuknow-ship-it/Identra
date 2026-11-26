@@ -73,7 +73,7 @@ CUSTOM_STOP_BODY = {"id": "{profile_id}"}
 # --------------------------------------------------------------------------
 # 四、浏览行为参数（全部是区间 → 每次运行节律不同）
 # --------------------------------------------------------------------------
-SITES_PER_RUN = (3, 5)          # 每轮随机访问几个站
+SITES_PER_RUN = (3, 4)          # 每轮随机访问几个站（C222：3~4，覆盖三类别后不乱加）
 PAGE_TIMEOUT_MS = 30_000        # 页面加载超时（单站失败只跳过，不中断整体）
 PAGE_GOTO_WAIT_UNTIL = "domcontentloaded"   # SPA 用 load 会长时间空等
 
@@ -82,15 +82,25 @@ PAUSE_AFTER_CONSENT = (1.0, 2.5)
 PAUSE_AFTER_CLICK = (2.0, 5.0)
 PAUSE_BEFORE_LEAVE = (1.0, 3.0)
 
-SCROLL_ROUNDS = (3, 6)          # 每站滚动轮数
+# C222：单站目标停留时长（秒）。用户要求「每站随机浏览 30~60 秒」——
+# 实现方式不是开头 sleep 一大段（那是「打开就不动」，最像机器人），
+# 而是记下目标时长，动作做完后用「继续滚动 + 分段微动停顿」把时间填满。
+SITE_STAY_SECONDS = (30.0, 60.0)
+
+SCROLL_ROUNDS = (2, 4)          # 每站滚动轮数（C222：2~4 次）
 SCROLL_STEP_PX = (220, 620)     # 单次滚动距离
 SCROLL_GAP_MS = (300, 1300)     # 两次滚动之间的停顿
 BACK_SCROLL_PROB = 0.25         # 回滚概率（真实用户会往回看）
 BACK_SCROLL_PX = (80, 260)
 
 CLICKS_PER_SITE = (1, 2)        # 每站点击几个站内链接
-MAX_STAY_PER_SITE_S = 180       # 单站最长停留（防跑飞）
+MAX_STAY_PER_SITE_S = 180       # 单站最长停留（防跑飞；正常 30~60s 到不了这里）
 MAX_PAGES_OPEN = 6              # 自检：任务自建的标签页总数上限（超过即视为泄漏）
+
+# C222：成熟环境自动跳过（防重复预热）。阈值可在 sites_config.json 的
+# matureCheck 段覆盖；这里是「配置缺失时的默认值」。
+MATURE_COOKIES = 100            # Cookie 总数 >= 该值
+MATURE_DOMAINS = 30             # 且覆盖域名数 >= 该值 ⇒ 判定已成熟，跳过预热
 
 MOUSE_STEPS = (18, 46)          # 鼠标轨迹插值点数
 MOUSE_STEP_DELAY_MS = (4, 22)   # 每个插值点之间的延时

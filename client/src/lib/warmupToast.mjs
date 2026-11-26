@@ -49,6 +49,17 @@ export function buildWarmupToast(w) {
   }
 
   if (w.status === 'skipped') {
+    // C222：skipped 有两种语义，不能同一套颜色 ——
+    //   skipKind='mature' ⇒ 环境已经够成熟，跳过是**好事**（绿色正向回执）。
+    //   其他 skipped   ⇒ 跑不了（缺 Python 依赖 / 被配置关掉），红色提示但要说明原因。
+    if (w.skipKind === 'mature') {
+      return {
+        ok: true,
+        msg: '✅ 环境已成熟，跳过预热',
+        detail: w.reason || null,
+        durationMs: 6000,
+      };
+    }
     return {
       ok: false,
       msg: 'Cookie 预热已跳过',

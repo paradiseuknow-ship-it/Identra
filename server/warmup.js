@@ -226,6 +226,9 @@ function publicState(profileId) {
   return {
     status: s.status,
     running,
+    // C222：skipped 的两种含义要分开 —— 'mature' 是「环境已经够成熟，跳过是好事」，
+    // 其他 skipped 是「跑不了」（缺依赖 / 被关闭）。前端配色与文案依赖这个字段。
+    skipKind: s.skipKind || null,
     startedAt: s.startedAt || null,
     finishedAt: s.finishedAt || null,
     durationMs,
@@ -280,6 +283,12 @@ function normalizeResult(report) {
     newDomains: Array.isArray(ck.newDomains) ? ck.newDomains.slice(0, 30) : [],
     fingerprintOk: !fp.drift || Object.keys(fp.drift).length === 0,
     fingerprintDrift: fp.drift || null,
+    // C222：脚本判定「环境已成熟，本次不访问任何站点」—— 这既不是失败也不是「0 站成功」，
+    // 必须单独成一种终态，否则产品侧会把正常的跳过报成 failed。
+    skippedMature: report.skippedMature === true,
+    matureCheck: report.matureCheck || null,
+    country: report.country || null,
+    countryRequested: report.countryRequested || null,
     exit: summary
       ? {
           ip: summary.ip || null,
@@ -334,12 +343,20 @@ function fmtDuration(ms) {
 function resultHtml(profileId, state) {
   const r = state.result || null;
   const ok = state.status === 'done';
-  const title = ok
-    ? (r && r.okSites === r.totalSites ? '✅ Cookie 预热完成' : '✅ Cookie 预热完成（部分站点跳过）')
-    : '⚠️ Cookie 预热未完成';
-  const headline = r
-    ? r.okSites + '/' + r.totalSites + ' 站成功 · 用时 ' + fmtDuration((state.finishedAt || Date.now()) - state.startedAt)
-    : fmtDuration((state.finishedAt || Date.now()) - state.startedAt);
+  // C222：「已成熟 ⇒ 跳过」既不是完成也不是失败，标题与摘要要单独写，
+  // 否则用户看到一个「完成 0/0 站」的页面会以为坏了。
+  const matureSkip = state.skipKind === 'mature' || !!(r && r.skippedMature);
+  const title = matureSkip
+    ? '✅ 环境已成熟 · 无需重复预热'
+    : (ok
+        ? (r && r.okSites === r.totalSites ? '✅ Cookie 预热完成' : '✅ Cookie 预热完成（部分站点跳过）')
+        : '⚠️ Cookie 预热未完成');
+  const headline = (matureSkip && r)
+    ? '已有 Cookie ' + r.cookiesBefore + ' 条 / 域名 ' + r.domainsBefore + ' 个 · 用时 '
+      + fmtDuration((state.finishedAt || Date.now()) - state.startedAt)
+    : (r
+        ? r.okSites + '/' + r.totalSites + ' 站成功 · 用时 ' + fmtDuration((state.finishedAt || Date.now()) - state.startedAt)
+        : fmtDuration((state.finishedAt || Date.now()) - state.startedAt));
 
   const exit = r && r.exit;
   const exitLine = exit
@@ -413,21 +430,29 @@ function resultHtml(profileId, state) {
     + '.tip{margin-top:16px;font-size:12px;color:#64748b;line-height:1.6}'
     + '</style></head><body><div class="card">'
     + '<h1>' + title + '</h1><div class="sub">环境 ' + esc(profileId) + ' · ' + esc(headline) + ' · 出口 ' + esc(exitLine) + '</div>'
-    + (r
+    + (r && !matureSkip
         ? '<div class="stats">'
           + '<div class="stat"><b class="' + (r.cookieDelta > 0 ? 'ok' : '') + '">' + (r.cookieDelta >= 0 ? '+' : '') + r.cookieDelta + '</b><span>Cookie 净增</span></div>'
           + '<div class="stat"><b class="' + (r.newDomains.length ? 'ok' : '') + '">+' + r.newDomains.length + '</b><span>新增域名</span></div>'
           + '<div class="stat"><b>' + r.okSites + '/' + r.totalSites + '</b><span>站点成功</span></div>'
           + '</div>'
         : '')
-    + (r ? '<div class="row"><span class="k">Cookie 总量</span><span class="v">' + r.cookiesBefore + ' → ' + r.cookiesAfter + '</span></div>' : '')
-    + (r ? '<div class="row"><span class="k">域名总数</span><span class="v">' + r.domainsBefore + ' → ' + r.domainsAfter + '</span></div>' : '')
+    + (r && !matureSkip ? '<div class="row"><span class="k">Cookie 总量</span><span class="v">' + r.cookiesBefore + ' → ' + r.cookiesAfter + '</span></div>' : '')
+    + (r && !matureSkip ? '<div class="row"><span class="k">域名总数</span><span class="v">' + r.domainsBefore + ' → ' + r.domainsAfter + '</span></div>' : '')
+    + (matureSkip && r && r.matureCheck
+        ? '<div class="row"><span class="k">成熟阈值</span><span class="v">Cookie ≥ '
+          + (r.matureCheck.threshold || {}).cookies + ' 且 域名 ≥ ' + (r.matureCheck.threshold || {}).domains + '</span></div>'
+        : '')
+    + (r && r.country ? '<div class="row"><span class="k">站点池</span><span class="v">' + esc(r.country) + '</span></div>' : '')
     + newDomains
     + fpLine
-    + (siteRows ? '<table><thead><tr><th>站点</th><th>结果</th><th>用时</th><th>Cookie</th><th>说明</th></tr></thead><tbody>' + siteRows + '</tbody></table>' : '')
+    + (siteRows && !matureSkip ? '<table><thead><tr><th>站点</th><th>结果</th><th>用时</th><th>Cookie</th><th>说明</th></tr></thead><tbody>' + siteRows + '</tbody></table>' : '')
     + reasonLine
-    + '<div class="tip">Cookie 已写入该环境的 profile 目录（浏览器是持久化上下文），关闭窗口不会丢；'
-    + '本页只是本次预热的结果快照，不随之后浏览更新。详细报告在 tools/cookie_warmup/logs/。</div>'
+    + (matureSkip
+        ? '<div class="tip">本次没有访问任何站点 —— 重复预热既浪费代理流量，也会因为「同一环境反复访问同一批站」形成机械规律。'
+          + '需要强制补一轮（环境重置 / 长期闲置唤醒）：命令行加 <code>--force</code>，或在控制台点该环境的「养 Cookie」。</div>'
+        : '<div class="tip">Cookie 已写入该环境的 profile 目录（浏览器是持久化上下文），关闭窗口不会丢；'
+          + '本页只是本次预热的结果快照，不随之后浏览更新。详细报告在 tools/cookie_warmup/logs/。</div>')
     + '</div></body></html>';
 }
 
@@ -480,7 +505,15 @@ function finish(profileId, state, code, extra) {
   state.result = result;
 
   const okSites = result ? result.okSites : 0;
-  if (code === 0 && result && okSites > 0) {
+  if (code === 0 && result && result.skippedMature) {
+    // C222：脚本接管后先数了一遍，判定「已经够成熟」⇒ 一个站都没访问。
+    // 这是**成功**（省了流量、也没制造机械规律），单独成 skipped/mature 终态。
+    const mc = result.matureCheck || {};
+    state.status = 'skipped';
+    state.skipKind = 'mature';
+    state.reason = '环境已成熟（Cookie ' + num(mc.cookies) + ' 条 / 域名 ' + num(mc.domains)
+      + ' 个，阈值 ' + num((mc.threshold || {}).cookies) + '/' + num((mc.threshold || {}).domains) + '），已跳过预热';
+  } else if (code === 0 && result && okSites > 0) {
     state.status = 'done';
     state.reason = null;
   } else if (state._cancelled) {
@@ -570,6 +603,9 @@ async function start(profile, opts = {}) {
     '--json-out', state.jsonOut,
   ];
   if (cdpPort) args.push('--cdp-port', String(cdpPort));
+  // C222：--force 跳过「环境已成熟」检查（环境重置 / 长期闲置唤醒 / 手动补一轮）。
+  // 默认不带 —— 自动预热的第一原则是「没必要时不要动」。
+  if (opts.force) args.push('--force');
 
   let child;
   try {
@@ -620,7 +656,8 @@ async function start(profile, opts = {}) {
   }, opts.timeoutMs || DEFAULT_TIMEOUT_MS);
   if (state._timer.unref) state._timer.unref();
 
-  console.log('[warmup] 已启动预热 profile=' + id + ' sites=' + sites + ' cdp=' + (cdpPort || '无'));
+  console.log('[warmup] 已启动预热 profile=' + id + ' sites=' + sites + ' cdp=' + (cdpPort || '无')
+    + (opts.force ? ' --force' : ''));
   return publicState(id);
 }
 
