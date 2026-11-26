@@ -489,7 +489,21 @@ function proxyToPlaywright(proxy) {
   return p;
 }
 
-function buildArgs(profile) {
+// C220：可选 CDP 调试端口（供外部 Playwright/Puppeteer「接管已有实例」用）。
+//   Why：指纹注入与代理都在本进程的 launch 里完成，外部脚本若自己 launch 一个新浏览器，
+//   指纹与代理立刻丢失；正确姿势是让本进程启动、再把 CDP 端点交出去接管。
+//   默认不开启 —— 不传端口时 args 与既有完全一致（零行为变化）。CDP 端口等于
+//   「可完全控制浏览器」的能力，故只允许显式请求、只绑 127.0.0.1、端口范围 1024-65535。
+//   实测：Playwright 走 --remote-debugging-pipe，与 --remote-debugging-port 并存不冲突，
+//   /json/version 可达且既有 Playwright 会话不受影响。
+function normalizeCdpPort(v) {
+  const n = Number(v);
+  if (!Number.isInteger(n)) return null;
+  if (n < 1024 || n > 65535) return null;
+  return n;
+}
+
+function buildArgs(profile, opts) {
   const args = [
     '--no-sandbox',
     '--disable-dev-shm-usage',
@@ -564,6 +578,14 @@ function buildArgs(profile) {
     for (const a of profile.launchArgs) {
       if (typeof a === 'string' && a.trim()) args.push(a.trim());
     }
+  }
+
+  // C220：CDP 调试端口（显式请求才加）。profile.launchArgs 里若已手写过
+  // --remote-debugging-port，以用户值为准、不重复 push（Chromium 对重复开关取最后一个，
+  // 重复会让人误判「请求的端口生效了」）。
+  const cdpPort = normalizeCdpPort(opts && opts.remoteDebuggingPort);
+  if (cdpPort && !args.some((a) => /^--remote-debugging-port(=|$)/.test(a))) {
+    args.push('--remote-debugging-port=' + cdpPort);
   }
   return args;
 }
@@ -1146,13 +1168,22 @@ function planSessionReuse(session, profile, proxies) {
   return had === proxySignature(proxySourceOf(profile, proxies)) ? 'reuse' : 'relaunch';
 }
 
-async function launch(profile, proxies) {
+async function launch(profile, proxies, opts) {
+  const wantPort = normalizeCdpPort(opts && opts.remoteDebuggingPort);
   let existing = sessions.get(profile.id);
   if (existing && existing.context) {
     // 进程已崩但 disconnected 尚未触发（或已触发但残留）⇒ 清掉走全新启动，避免复用死 context
     try {
       if (existing.context.isClosed()) { sessions.delete(profile.id); existing = null; }
     } catch (e) { /* 读存活状态失败：按存在处理，行为与旧实现一致 */ }
+  }
+  // C220：CDP 端口是**启动参数**，运行中的会话无法热加。请求的端口与现有会话不一致时
+  // 必须重建，否则外部脚本会连到一个没人监听的端口（表现为 ECONNREFUSED，且用户
+  // 以为「已经接管了正在跑的那个窗口」）。未请求端口（wantPort=null）时完全保持原有复用语义。
+  if (existing && wantPort && (existing.cdpPort || null) !== wantPort) {
+    console.warn('[cdp] profile ' + profile.id + ' CDP 端口变更（' + (existing.cdpPort || '未开启') + ' -> ' + wantPort + '），重建会话以应用');
+    await close(profile.id);
+    existing = null;
   }
   if (existing) {
     const plan = planSessionReuse(existing, profile, proxies);
@@ -1164,14 +1195,16 @@ async function launch(profile, proxies) {
     await close(profile.id);
     _proxyRelaunched.add(profile.id);
   }
+  // 并发去重按 profile 维度：同 profile 并发 launch 只会有一份在飞，此时 opts 以先到者为准
+  // （后到者的 cdpPort 差异会由上面「端口变更 ⇒ 重建」分支在下一轮登录时纠正）。
   if (_launchInFlight.has(profile.id)) return _launchInFlight.get(profile.id);
-  const p = _launchProfile(profile, proxies).finally(() => { _launchInFlight.delete(profile.id); });
+  const p = _launchProfile(profile, proxies, { remoteDebuggingPort: wantPort }).finally(() => { _launchInFlight.delete(profile.id); });
   _launchInFlight.set(profile.id, p);
   return p;
 }
 
 
-async function _launchProfile(profile, proxies) {
+async function _launchProfile(profile, proxies, opts) {
   let shimServers = []; // C64 L2：声明提到 try 外——失败路径清理需要
   try {
   // C192：签名必须在本地 shim 改写之前取 —— shim 会把 server 换成 127.0.0.1:随机端口，
@@ -1308,7 +1341,7 @@ async function _launchProfile(profile, proxies) {
   // switch 携带 identity 值（identity.osVersion，schema V4 校验格式）；identity 缺失时
   // 发裸开关 = Native value_or fallback 语义（原生 GetPlatformVersion()）。
   // C2 inactive（manifest 未激活或非 native 二进制）：不注入任何 fp-* switch = stock。
-  const launchArgs = buildArgs(profile);
+  const launchArgs = buildArgs(profile, opts);
   if (isC2PlatformVersionActive()) {
     const identityPv = identity.identity.osVersion;
     launchArgs.push(identityPv ? '--fp-platform-version=' + identityPv : '--fp-platform-version');
@@ -1697,7 +1730,7 @@ ${warnItems.length
     } catch (e) {}
   }
 
-  const session = { context, page, fp, proxy: proxy || null, proxySourceSig, profileId: profile.id, startedAt: Date.now(), shimServers, chromePid, pages: [page], activePageIndex: 0, behavior: behavior || {} };
+  const session = { context, page, fp, proxy: proxy || null, proxySourceSig, profileId: profile.id, startedAt: Date.now(), shimServers, chromePid, pages: [page], activePageIndex: 0, behavior: behavior || {}, cdpPort: normalizeCdpPort(opts && opts.remoteDebuggingPort) || null };
   sessions.set(profile.id, session);
 
   // C184 下半段：会话已建立，CDP 回读真实引擎版本做兜底（fire-and-forget，不阻塞启动；
@@ -2077,10 +2110,47 @@ function getLastLaunchSummary(profileId) {
   return lastLaunchSummaries.get(profileId) || null;
 }
 
+// C220：把已开启的 CDP 端点描给外部调用方（Python/Node 脚本接管用）。
+//   只读、只在会话真带 cdpPort 时返回；未开启 ⇒ null（脚本据此决定是否带端口重启）。
+//   wsUrl 由本进程代查 /json/version —— 外部脚本不必自己拼 HTTP 请求，也不必关心
+//   Chromium 的具体返回形态；查不到（刚启动 / 端口还没起）则 wsUrl=null，脚本可重试。
+function fetchCdpVersion(httpUrl) {
+  return new Promise((resolve) => {
+    let req;
+    try {
+      req = require('http').get(httpUrl + '/json/version', { timeout: 3000 }, (res) => {
+        let d = '';
+        res.on('data', (c) => (d += c));
+        res.on('end', () => {
+          try { resolve(JSON.parse(d) || null); } catch (e) { resolve(null); }
+        });
+      });
+    } catch (e) { return resolve(null); }
+    req.on('error', () => resolve(null));
+    req.on('timeout', () => { req.destroy(); resolve(null); });
+  });
+}
+
+async function describeCdp(profileId) {
+  const s = sessions.get(profileId);
+  const port = s && s.cdpPort;
+  if (!port) return null;
+  const httpUrl = 'http://127.0.0.1:' + port;
+  const ver = await fetchCdpVersion(httpUrl);
+  return {
+    port,
+    httpUrl,
+    wsUrl: (ver && ver.webSocketDebuggerUrl) || null,
+    browser: (ver && ver.Browser) || null,
+  };
+}
+
 module.exports = {
   launch, getSession, isRunning, runtimeSnapshots, getPage, close, closeAll, screenshot, navigate,
   getLastIntegrity, // C217：启动瞬间的体检结论（含 IP 质量）回传前端
   getLastLaunchSummary, // C218：启动摘要（出口 IP/类型/运营商 + 自动对齐项）
+  // C220：CDP 接管面 —— describeCdp 供路由回传端点；normalizeCdpPort 供路由校验入参
+  describeCdp, normalizeCdpPort,
   // C218：暴露纯函数供守护测试直接断言「自动对齐」判定口径
   launchSummaryOf,
   // PHASE 17-A：测试专用 session 注入接缝（生产路径零调用，见函数注释）

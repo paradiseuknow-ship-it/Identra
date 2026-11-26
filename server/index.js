@@ -866,7 +866,16 @@ browserRouter.post('/browser/:id/launch', async (req, res) => {
       db.upsertProfile(p);
       auditReq(req, 'proxy.auto_rotate', 'profile', p.id, { to: rot.to.id, reason: rot.reason });
     }
-    await browserManager.launch(p, proxies);
+    // C220：可选 CDP 调试端口 —— 外部 Playwright/Puppeteer 「接管已启动实例」必须知道
+    // ws 端点。不传 ⇒ 不开启（args 与旧版完全一致）；传了非法值 ⇒ 400 明确拒绝，
+    // 绝不静默忽略（静默忽略会让脚本连一个不存在的端口，却以为「已接管正在跑的那个窗口」）。
+    const rawPort = (req.body || {}).cdpPort;
+    let cdpPort = null;
+    if (rawPort !== undefined && rawPort !== null && rawPort !== '') {
+      cdpPort = browserManager.normalizeCdpPort(rawPort);
+      if (!cdpPort) return res.status(400).json({ ok: false, error: 'cdpPort 非法：需 1024-65535 的整数' });
+    }
+    await browserManager.launch(p, proxies, { remoteDebuggingPort: cdpPort });
     // C192：本次启动是否因代理配置变更而自动重建过 —— 必须回传，否则用户无法分辨
     // 「用了新代理」还是「仍卡在旧代理的错误页」。
     const proxySwitched = browserManager.consumeProxyRelaunched(p.id);
@@ -877,19 +886,33 @@ browserRouter.post('/browser/:id/launch', async (req, res) => {
     // 正向回执「体检通过 · 住宅宽带 (Orange / FR) · <ip>」+「已自动优化对齐：…」，
     // 让用户能确认体检与对齐真的执行过。只读附加字段，未启动/无出口信息时为 null。
     const launchSummary = browserManager.getLastLaunchSummary(p.id);
+    // C220：回传 CDP 端点（含代查的 webSocketDebuggerUrl），外部脚本照此 connect_over_cdp。
+    // 未请求端口 / 会话不带端口 ⇒ null，脚本自行走「无端口」分支。
+    const cdp = await browserManager.describeCdp(p.id);
     auditReq(req, 'browser.launch', 'profile', p.id, {
       name: p.name,
       proxySwitched,
       envStatus: envHealth ? envHealth.status : null,
       ipType: launchSummary ? launchSummary.ipType : null,
+      cdpPort: cdp ? cdp.port : null,
     });
-    res.json({ ok: true, running: true, proxySwitched, envHealth, launchSummary });
+    res.json({ ok: true, running: true, proxySwitched, envHealth, launchSummary, cdp });
   } catch (e) {
     res.status(500).json({ ok: false, error: String(e.message || e).slice(0, 300) });
   }
 });
-browserRouter.post('/browser/:id/stop', async (req, res) => {
-  try {
+// C220：查询当前会话的 CDP 端点（外部接管脚本用）。
+// 语义：会话未开端口 ⇒ cdp:null（脚本据此决定带 cdpPort 重启），浏览器未运行 ⇒ 400。
+// 只读接口，不触发启动/重启。
+browserRouter.get('/browser/:id/cdp', async (req, res) => {
+  const p = db.getProfile(req.params.id);
+  if (!p) return res.status(404).json({ error: 'not found' });
+  if (!guardProfile(res, req.identityUser, p, 'profile:use')) return;
+  if (!browserManager.isRunning(p.id)) return res.status(400).json({ ok: false, error: '浏览器未运行' });
+  const cdp = await browserManager.describeCdp(p.id);
+  res.json({ ok: true, cdp });
+});
+browserRouter.post('/browser/:id/stop', async (req, res) => {  try {
     const p = db.getProfile(req.params.id);
     if (!p) return res.status(404).json({ error: 'not found' });
     if (!guardProfile(res, req.identityUser, p, 'profile:use')) return;

@@ -1,0 +1,6 @@
+# cookie_warmup 运行依赖（Python 3.10+）
+#
+# 说明：playwright 只用到 connect_over_cdp（接管产品已启动的浏览器），
+# 不需要执行 `playwright install` 下载浏览器内核。
+requests>=2.31
+playwright>=1.44

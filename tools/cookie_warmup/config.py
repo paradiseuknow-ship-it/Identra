@@ -1,0 +1,122 @@
+"""
+cookie_warmup / config.py —— 全部可调项集中于此，改这里，不改逻辑。
+
+设计原则：
+1) 任何「环境相关」的东西（API 地址、profile id、端口）都可被环境变量覆盖，
+   方便 CI / 批量脚本注入，不用改文件；
+2) 任何「行为相关」的东西（停顿秒数、滚动次数、点击数）都用区间而不是定值，
+   定值行为会形成可被统计识别的固定节律；
+3) 指纹浏览器差异只体现在 adapters.py 的 ADAPTER 选择上，浏览逻辑与产品无关。
+"""
+
+from __future__ import annotations
+
+import os
+
+# --------------------------------------------------------------------------
+# 一、指纹浏览器接入
+# --------------------------------------------------------------------------
+# ADAPTER 取值：
+#   "identra"    —— 本仓库自建指纹浏览器（指纹注入 / 代理 / 时区语言对齐都在服务端完成，
+#                   脚本只负责「启动 + 接管 + 浏览」，是三者中指纹质量最高的路径）
+#   "adspower"   —— AdsPower 本地 API（默认 http://127.0.0.1:50325）
+#   "bitbrowser" —— 比特浏览器本地 API（默认 http://127.0.0.1:54345）
+#   "custom"     —— 其它同类产品，用下方 CUSTOM_* 模板描述其接口形状
+ADAPTER = os.getenv("CW_ADAPTER", "identra")
+
+# 本地 API 根地址。Identra 默认 8787；AdsPower 50325；比特 54345。
+API_URL = os.getenv("CW_API_URL", "http://127.0.0.1:8787")
+
+# 要预热的环境 ID（Identra 的 profile id / AdsPower 的 user_id / 比特的 id）
+PROFILE_ID = os.getenv("CW_PROFILE_ID", "p_mwxfm18pvqub")
+
+# 仅 Identra 用：部署为「token 模式」时必填（本地 local 模式留空即可）。
+# 对应请求头 x-fpb-token；也支持 Authorization: Bearer。
+API_KEY = os.getenv("CW_API_KEY", "")
+
+# --------------------------------------------------------------------------
+# 二、CDP 接管端口
+# --------------------------------------------------------------------------
+# 关键：接管的前提是浏览器启动时带 --remote-debugging-port。
+#   Identra：把 CDP_PORT 传给 launch 接口即可（服务端会自动加参数；不传则不开端口）。
+#   AdsPower / 比特：产品自身会开调试端口并在 start 响应里回 ws，无需本项。
+CDP_PORT = int(os.getenv("CW_CDP_PORT", "9333"))
+
+# 接管失败时的重试：Chromium 端口监听通常比 API 返回晚 0.2~2s。
+CDP_CONNECT_RETRIES = 8
+CDP_CONNECT_INTERVAL_S = 1.0
+
+# --------------------------------------------------------------------------
+# 三、custom 适配器接口模板（只有 ADAPTER=="custom" 时生效）
+# --------------------------------------------------------------------------
+# 以比特浏览器为例的等价描述：
+#   CUSTOM_START_METHOD = "POST"
+#   CUSTOM_START_PATH   = "/browser/open"
+#   CUSTOM_START_BODY   = {"id": "{profile_id}"}
+#   CUSTOM_WS_JSON_PATH = "data.ws"
+#   CUSTOM_STOP_PATH    = "/browser/close"
+#   CUSTOM_STOP_BODY    = {"id": "{profile_id}"}
+# 以 AdsPower 为例（GET）：
+#   CUSTOM_START_METHOD = "GET"
+#   CUSTOM_START_PATH   = "/api/v1/browser/start"
+#   CUSTOM_START_QUERY  = {"user_id": "{profile_id}", "headless": "0"}
+#   CUSTOM_WS_JSON_PATH = "data.ws.puppeteer"
+CUSTOM_START_METHOD = os.getenv("CW_CUSTOM_START_METHOD", "POST")
+CUSTOM_START_PATH = os.getenv("CW_CUSTOM_START_PATH", "/browser/open")
+CUSTOM_START_BODY = {"id": "{profile_id}"}
+CUSTOM_START_QUERY: dict = {}
+CUSTOM_WS_JSON_PATH = os.getenv("CW_CUSTOM_WS_PATH", "data.ws")
+CUSTOM_STOP_METHOD = os.getenv("CW_CUSTOM_STOP_METHOD", "POST")
+CUSTOM_STOP_PATH = os.getenv("CW_CUSTOM_STOP_PATH", "/browser/close")
+CUSTOM_STOP_BODY = {"id": "{profile_id}"}
+
+# --------------------------------------------------------------------------
+# 四、浏览行为参数（全部是区间 → 每次运行节律不同）
+# --------------------------------------------------------------------------
+SITES_PER_RUN = (3, 5)          # 每轮随机访问几个站
+PAGE_TIMEOUT_MS = 30_000        # 页面加载超时（单站失败只跳过，不中断整体）
+PAGE_GOTO_WAIT_UNTIL = "domcontentloaded"   # SPA 用 load 会长时间空等
+
+READ_PAUSE = (3.0, 8.0)         # 每站「阅读」主停顿（秒）
+PAUSE_AFTER_CONSENT = (1.0, 2.5)
+PAUSE_AFTER_CLICK = (2.0, 5.0)
+PAUSE_BEFORE_LEAVE = (1.0, 3.0)
+
+SCROLL_ROUNDS = (3, 6)          # 每站滚动轮数
+SCROLL_STEP_PX = (220, 620)     # 单次滚动距离
+SCROLL_GAP_MS = (300, 1300)     # 两次滚动之间的停顿
+BACK_SCROLL_PROB = 0.25         # 回滚概率（真实用户会往回看）
+BACK_SCROLL_PX = (80, 260)
+
+CLICKS_PER_SITE = (1, 2)        # 每站点击几个站内链接
+MAX_STAY_PER_SITE_S = 180       # 单站最长停留（防跑飞）
+MAX_PAGES_OPEN = 6              # 自检：任务自建的标签页总数上限（超过即视为泄漏）
+
+MOUSE_STEPS = (18, 46)          # 鼠标轨迹插值点数
+MOUSE_STEP_DELAY_MS = (4, 22)   # 每个插值点之间的延时
+MICRO_MOVE_TIMES = (1, 4)       # 「阅读」期间的微小手部抖动次数
+
+# 任务结束后是否保持浏览器打开
+#   True  —— 只断开 CDP 连接，窗口与 profile 留在运行态（推荐：cookie 落盘后用户可继续用）
+#   False —— 调对应产品的 stop 接口关闭浏览器（cookie 已写入 user-data-dir，关掉不会丢）
+KEEP_BROWSER_OPEN = os.getenv("CW_KEEP_OPEN", "1") not in ("0", "false", "False")
+
+# --------------------------------------------------------------------------
+# 五、站点选择策略
+# --------------------------------------------------------------------------
+# "auto" —— 按环境的出口国家自动选语区（德国环境优先德语站，更符合真实用户轨迹）
+# "de" / "intl" —— 强制指定
+LOCALE_GROUP = os.getenv("CW_LOCALE", "auto")
+
+# 新增标签页是否复用「启动落地页」那个 tab（True 会改变用户当前页）
+# 默认 False：另开一个任务专用标签页，结束时关掉，不污染用户窗口。
+REUSE_FIRST_TAB = False
+
+# --------------------------------------------------------------------------
+# 六、输出
+# --------------------------------------------------------------------------
+LOG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
+SCREENSHOT_EACH_SITE = os.getenv("CW_SHOT", "0") in ("1", "true", "True")
+
+# 随机种子：留空=每次不同（推荐）；填整数=可复现（调试用）
+RANDOM_SEED = os.getenv("CW_SEED", "").strip() or None
