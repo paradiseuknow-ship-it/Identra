@@ -603,6 +603,18 @@ function AccountTab({ form, setField, setBehavior, vault, setVault, vaultSummary
         <div className="space-y-3">
           <Toggle label="继续浏览上次打开的网页" checked={form.launchBehavior?.restoreLastSession === true} onChange={(v) => setBehavior('restoreLastSession', v)} />
           <Toggle label="禁止加载视频" checked={form.launchBehavior?.blockVideo === true} onChange={(v) => setBehavior('blockVideo', v)} />
+          {/* C223：单环境的「自动养 Cookie」开关（总开关在系统设置里，两者是「与」关系） */}
+          <div>
+            <Toggle
+              label="启动后自动养 Cookie（拟人化浏览高价值站点）"
+              checked={form.autoWarmup !== false}
+              onChange={(v) => setField('autoWarmup', v)}
+            />
+            <div className="text-xs text-slate-500 mt-1">
+              与「系统设置 → Cookie 养成」是单环境开关与总开关的关系：任一关闭都不自动执行。
+              环境已成熟（Cookie ≥ 100 且域名 ≥ 30）时会自动跳过；需要时仍可在环境上手动点「养 Cookie」。
+            </div>
+          </div>
           <div>
             <Toggle label="隐身窗口模式（有界面但移出屏幕外）" checked={form.launchBehavior?.hiddenWindow === true} onChange={(v) => setBehavior('hiddenWindow', v)} />
             <div className="text-xs text-slate-500 mt-1">
@@ -875,6 +887,8 @@ function emptyProfile() {
     headless: false, proxyMode: 'inline', proxyId: null, proxyInline: null,
     os: 'Windows', browser: 'Chrome',
     startupUrls: '', cookieImport: '', launchArgs: '',
+    // C223：单环境是否「启动后自动养 Cookie」；全局开关在「系统设置 → Cookie 养成」里。
+    autoWarmup: true,
     launchBehavior: {
       restoreLastSession: false,
       blockVideo: false,
@@ -920,6 +934,8 @@ function normalizeProfile(profile) {
     browser: profile.browser || 'Chrome',
     startupUrls: Array.isArray(profile.startupUrls) ? profile.startupUrls.join('\n') : (profile.startupUrls || ''),
     cookieImport: profile.cookieImport || '',
+    // C223：缺省视为开（与后端 p.autoWarmup !== false 的语义一致，避免「没存过 = 关」的误判）
+    autoWarmup: profile.autoWarmup !== false,
     launchArgs: Array.isArray(profile.launchArgs) ? profile.launchArgs.join('\n') : (profile.launchArgs || ''),
     launchBehavior: {
       restoreLastSession: false,
@@ -970,6 +986,8 @@ function buildPayload(form) {
     os: form.os,
     browser: form.browser,
     startupUrls: parseLines(form.startupUrls),
+    // C223：单环境「启动后自动养 Cookie」（后端缺省开，只有显式 false 才关）
+    autoWarmup: form.autoWarmup !== false,
     launchArgs: parseLines(form.launchArgs),
     launchBehavior: form.launchBehavior || {
       restoreLastSession: false,

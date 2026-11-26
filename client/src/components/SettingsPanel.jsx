@@ -19,6 +19,9 @@ export default function SettingsPanel({ notify, requestConfirm, proxies = [], on
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState(null);
   const [pendingRestore, setPendingRestore] = useState(null); // C47：两步恢复确认
+  // C223：自动养 Cookie 的全局开关（与 LLM 配置互不影响，读失败也不阻断本页其它区块）
+  const [warmupAuto, setWarmupAuto] = useState(null);
+  const [warmupSaving, setWarmupSaving] = useState(false);
 
   const load = useCallback(async () => {
     try {
@@ -29,6 +32,10 @@ export default function SettingsPanel({ notify, requestConfirm, proxies = [], on
       setBaseUrl((l.baseUrl && l.baseUrl.set && l.baseUrl.masked) || '');
       setProvider((l.provider && l.provider.set && l.provider.masked) || '');
     } catch (e) { notify('加载设置失败: ' + e.message, false); }
+    try {
+      const w = await api.getWarmupSettings();
+      setWarmupAuto(w.settings || null);
+    } catch (e) { /* 开关读不到只影响这一块，绝不阻断 LLM 配置的展示 */ }
   }, [notify]);
 
   useEffect(() => { load(); }, [load]);
@@ -42,6 +49,25 @@ export default function SettingsPanel({ notify, requestConfirm, proxies = [], on
       await load();
     } catch (e) { notify('保存失败: ' + e.message, false); }
     finally { setSaving(false); }
+  }
+
+  // C223：切换「启动后自动养 Cookie」。环境变量强制关闭时不做无效尝试（后端也会拒绝被覆盖）。
+  async function toggleWarmupAuto() {
+    if (!warmupAuto || warmupSaving) return;
+    if (warmupAuto.envOverride) {
+      notify('已被环境变量 FPB_WARMUP_AUTO=0 强制关闭，界面无法覆盖', false);
+      return;
+    }
+    const next = !warmupAuto.auto;
+    setWarmupSaving(true);
+    try {
+      const r = await api.updateWarmupSettings(next);
+      setWarmupAuto(r.settings || null);
+      notify(next
+        ? '已开启 Cookie 养成：以后每次启动环境都会自动执行'
+        : '已关闭 Cookie 养成：启动环境不再自动执行（手动「养 Cookie」仍可用）');
+    } catch (e) { notify('保存失败: ' + e.message, false); }
+    finally { setWarmupSaving(false); }
   }
 
   async function runTest() {
@@ -165,6 +191,48 @@ export default function SettingsPanel({ notify, requestConfirm, proxies = [], on
               {testResult.ok ? `✅ ${testResult.model} · ${testResult.latencyMs}ms` : `❌ ${testResult.error}${testResult.message ? ' · ' + testResult.message : ''}`}
             </span>
           )}
+        </div>
+      </div>
+
+      {/* C223：Cookie 养成全局开关 —— 关掉后启动环境不再自动执行，也不会为其开 CDP 端口 */}
+      <div className="bg-panel/60 border border-edge rounded-lg p-4 space-y-3">
+        <div className="flex items-start justify-between gap-4">
+          <div className="min-w-0">
+            <div className="text-sm font-medium text-slate-200">Cookie 养成（启动环境后自动执行）</div>
+            <div className="text-xs text-slate-500 mt-1 leading-relaxed">
+              开启后每次启动环境都会接管该浏览器，拟人化浏览 3~4 个本土高权重站点，把真实 Cookie 沉淀进该环境的 profile；
+              环境已成熟（Cookie ≥ 100 且域名 ≥ 30）时会自动跳过，不重复访问。
+              关闭后启动不再执行，也不会为该环境开启 CDP 调试端口。
+            </div>
+            <div className="text-xs mt-1.5">
+              {!warmupAuto
+                ? <span className="text-slate-500">读取中…</span>
+                : warmupAuto.envOverride
+                  ? <span className="text-amber-400">当前：已被环境变量 FPB_WARMUP_AUTO=0 强制关闭（界面不可覆盖）</span>
+                  : (warmupAuto.auto
+                      ? <span className="text-emerald-400">当前：开启{warmupAuto.source === 'default' ? '（默认）' : ''} · 启动环境后自动养</span>
+                      : <span className="text-slate-400">当前：关闭 · 启动环境不养 Cookie；需要时可在环境上手动点「养 Cookie」</span>)}
+            </div>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={!!(warmupAuto && warmupAuto.auto)}
+            aria-label="启动环境后自动养 Cookie"
+            disabled={!warmupAuto || warmupSaving || !!(warmupAuto && warmupAuto.envOverride)}
+            onClick={toggleWarmupAuto}
+            className={
+              'relative shrink-0 w-12 h-6 rounded-full transition-colors disabled:opacity-40 '
+              + (warmupAuto && warmupAuto.auto ? 'bg-emerald-600' : 'bg-slate-600')
+            }
+          >
+            <span
+              className={
+                'absolute top-0.5 left-0.5 w-5 h-5 rounded-full bg-white transition-transform '
+                + (warmupAuto && warmupAuto.auto ? 'translate-x-6' : 'translate-x-0')
+              }
+            />
+          </button>
         </div>
       </div>
 

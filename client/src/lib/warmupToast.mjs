@@ -7,6 +7,7 @@
 //   · 状态全集 running/starting/done/failed/skipped/cancelled，其中 running/starting 不提示
 //     （启动瞬间已经有「已启动 + 体检」的回执，再弹一条只会互相盖掉）；
 //   · skipped 不是故障（没装 Python 依赖 / 被配置关掉），仍用红色但文案说「跳过」不吓人；
+//   · C223：skipKind='auto_off'（自动开关关闭）不提示 —— 那是配置状态不是事件；
 //   · queued（全局并发=1 时的排队）**故意不提示**：启动那一刻已经说过「已在后台开始养 Cookie，
 //     完成后提示」，这句在排队场景下依然成立；再补一条「排队中」只会让用户以为出了问题。
 
@@ -49,6 +50,10 @@ export function buildWarmupToast(w) {
   }
 
   if (w.status === 'skipped') {
+    // C223：开关关着导致的跳过 ⇒ **不弹**。这是用户自己的配置状态，不是一次事件；
+    // 每次启动都弹「已跳过」只会变成噪音。可发现性由「系统设置 → Cookie 养成」的状态行
+    // 与环境卡片上的「启动后不自动养 Cookie」标记承担。
+    if (w.skipKind === 'auto_off') return null;
     // C222：skipped 有两种语义，不能同一套颜色 ——
     //   skipKind='mature' ⇒ 环境已经够成熟，跳过是**好事**（绿色正向回执）。
     //   其他 skipped   ⇒ 跑不了（缺 Python 依赖 / 被配置关掉），红色提示但要说明原因。

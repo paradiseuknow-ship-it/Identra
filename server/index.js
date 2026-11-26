@@ -437,6 +437,8 @@ router.put('/profiles/:id', async (req, res) => {
     startupUrls: req.body.startupUrls ?? p.startupUrls,
     launchArgs: req.body.launchArgs ?? p.launchArgs,
     launchBehavior: req.body.launchBehavior ?? p.launchBehavior,
+    // C223：单环境是否「启动后自动养 Cookie」（缺省=开；只有显式 false 才关）。
+    autoWarmup: req.body.autoWarmup === undefined ? p.autoWarmup : req.body.autoWarmup !== false,
     fingerprintOverride: req.body.fingerprintOverride ?? p.fingerprintOverride,
   });
   const mergedOverride = { os: p.os, browser: p.browser, ...p.fingerprintOverride };
@@ -877,13 +879,16 @@ browserRouter.post('/browser/:id/launch', async (req, res) => {
       if (!cdpPort) return res.status(400).json({ ok: false, error: 'cdpPort 非法：需 1024-65535 的整数' });
     }
     // C221：启动后是否自动养 Cookie。
-    //   优先级：请求体 autoWarmup（显式）> 请求体 noAutoWarmup（脚本自调用）> profile.autoWarmup > 默认开。
-    //   默认开是用户要的语义（「每次启动环境后自动养」）；要关就把 profile.autoWarmup 置 false，
-    //   或用环境变量 FPB_WARMUP_AUTO=0 全局停用。任何情况下预热失败/缺依赖都不影响启动结果。
+    // C223：全局开关（系统设置里的「Cookie 养成」）与单环境开关（profile.autoWarmup）一起决定。
+    //   优先级：请求体 autoWarmup（显式）> 请求体 noAutoWarmup（脚本自调用）
+    //           > 全局开关 ∧ profile.autoWarmup > 默认开。
+    //   关掉时连 CDP 调试端口都不开 —— 端口只为「被外部脚本接管」服务，不接管就没必要暴露。
+    //   任何情况下预热失败 / 缺依赖都不影响启动结果（预热是增强项）。
     const body = req.body || {};
+    const autoState = warmup.getAuto();
     const autoWarmup = body.autoWarmup !== undefined
       ? !!body.autoWarmup
-      : (body.noAutoWarmup === true ? false : p.autoWarmup !== false);
+      : (body.noAutoWarmup === true ? false : (autoState.auto && p.autoWarmup !== false));
     if (autoWarmup && !cdpPort) {
       // 端口必须在 launch**之前**定下来：--remote-debugging-port 是启动参数、无法热加。
       // 若等启动完再挑，预热脚本 connect 时端口不一致会让服务端重建会话 —— 等于刚启动
@@ -913,6 +918,11 @@ browserRouter.post('/browser/:id/launch', async (req, res) => {
         .then((st) => { warmupState = st; })
         .catch((e) => console.warn('[warmup] 拉起失败（已忽略，不影响启动）:', e && e.message));
       warmupState = (warmupState && warmupState.status === 'running') ? warmupState : { status: 'starting', running: true };
+    } else {
+      // C223：开关关着 ⇒ 把「本次不自动养」写成**可观察终态**（skipped/auto_off），
+      // 而不是让启动响应带着上一条陈旧状态（可能是上次的 done / cancelled / 缺依赖 skipped）。
+      // 否则用户关掉开关后仍会看到「Cookie 预热已完成」，误判开关没生效。
+      warmupState = warmup.setAutoOff(p.id, warmup.autoOffReason(p.autoWarmup !== false ? null : false));
     }
     auditReq(req, 'browser.launch', 'profile', p.id, {
       name: p.name,
@@ -921,8 +931,11 @@ browserRouter.post('/browser/:id/launch', async (req, res) => {
       ipType: launchSummary ? launchSummary.ipType : null,
       cdpPort: cdp ? cdp.port : null,
       warmup: autoWarmup ? 'auto' : 'off',
+      // C223：审计里单独记「全局开关当时是开还是关」——「这次没预热」可能是单环境关，
+      // 也可能是全局关，两者排障方向完全不同。
+      warmupAutoEnabled: autoState.auto,
     });
-    res.json({ ok: true, running: true, proxySwitched, envHealth, launchSummary, cdp, warmup: warmupState });
+    res.json({ ok: true, running: true, proxySwitched, envHealth, launchSummary, cdp, warmup: warmupState, warmupAuto: autoState.auto });
   } catch (e) {
     res.status(500).json({ ok: false, error: String(e.message || e).slice(0, 300) });
   }
@@ -941,6 +954,29 @@ browserRouter.get('/browser/:id/cdp', async (req, res) => {
   } catch (e) {
     // Express 4 不捕获 async 抛错 ⇒ 不接住就是请求悬挂（客户端一直转圈，日志里什么都没有）。
     res.status(500).json({ ok: false, error: String((e && e.message) || e).slice(0, 300) });
+  }
+});
+// C223：自动养 Cookie 的全局开关（系统设置里读写）。
+// 语义：只决定「启动环境后是否自动执行」；关掉后在该环境手动点「养 Cookie」仍可单次执行。
+// FPB_WARMUP_AUTO=0 是运维逃生阀，优先级高于这里保存的值（回报里 source='env'，UI 据此禁用开关并说明）。
+browserRouter.get('/warmup/settings', (req, res) => {
+  try {
+    res.json({ ok: true, settings: warmup.getAuto() });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: String((e && e.message) || e).slice(0, 200) });
+  }
+});
+browserRouter.put('/warmup/settings', (req, res) => {
+  try {
+    const body = req.body || {};
+    if (typeof body.auto !== 'boolean') {
+      return res.status(400).json({ ok: false, error: 'auto 必须是布尔值（true=启动环境后自动养，false=不自动养）' });
+    }
+    const settings = warmup.setAuto(body.auto);
+    auditReq(req, 'warmup.settings', 'settings', 'runtime', { auto: body.auto, source: settings.source });
+    res.json({ ok: true, settings });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: String((e && e.message) || e).slice(0, 200) });
   }
 });
 // C221：Cookie 预热状态查询 —— 前端启动后轮询到终态才给用户最终提示。
@@ -964,21 +1000,34 @@ browserRouter.post('/browser/:id/warmup', async (req, res) => {
     }
     if (warmup.isRunning(p.id)) return res.json({ ok: true, warmup: warmup.status(p.id), alreadyRunning: true });
     warmup.resetProbe(); // 用户可能刚 pip install 完依赖，手动触发时重新探测
-    const cdp = await browserManager.describeCdp(p.id);
+    let cdp = await browserManager.describeCdp(p.id);
+    let relaunchedForCdp = false;
     if (!cdp || !cdp.port) {
-      // 端口是启动参数、无法热加 ⇒ 必须重启环境。明确拒绝，不静默失败（否则脚本会去连
-      // 一个没人监听的端口，表现成「莫名 ECONNREFUSED」）。
-      return res.status(400).json({
-        ok: false,
-        error: '当前会话未开启 CDP 调试端口，无法被接管。请先停止该环境再重新启动（自动预热会自动挑端口）',
-      });
+      // C223：总开关/单环境开关关着时，launch **不再**为该环境开调试端口（见 launch 路由的
+      // `if (autoWarmup && !cdpPort)`）。但「手动养 Cookie」是用户显式意图、必须能接管浏览器 ——
+      // 如果这里直接报错，用户会掉进死循环：要端口 → 得去打开开关 → 打开后还得重启环境。
+      // 既然「手动」本身就是一次显式动作，就由产品把这次重启做掉（浏览器会重开，属该操作的固有代价），
+      // 并在响应里回传 relaunchedForCdp，让前端如实告知，而不是静默闪一下。
+      const proxies = db.getProxies() || [];
+      await browserManager.close(p.id);
+      const port = await warmup.ensureCdpPort(p.id);
+      await browserManager.launch(p, proxies, { remoteDebuggingPort: port });
+      cdp = await browserManager.describeCdp(p.id);
+      relaunchedForCdp = true;
+      if (!cdp || !cdp.port) {
+        return res.status(500).json({
+          ok: false,
+          error: '已为该环境重启以开启 CDP 调试端口，但仍未取得端口，无法接管（请检查内核是否支持 --remote-debugging-port）',
+        });
+      }
     }
     // C222：force=true 时忽略「环境已成熟」检查（环境重置 / 长期闲置唤醒 / 手动补一轮）。
     // 自动预热（launch 路径）默认不带 force —— 没必要时不该动环境。
     const body = req.body || {};
-    const st = await warmup.start(p, { cdpPort: cdp.port, sites: body.sites, force: body.force === true });
-    auditReq(req, 'warmup.start', 'profile', p.id, { sites: body.sites || null, force: body.force === true, status: st.status });
-    res.json({ ok: true, warmup: st });
+    // C223：手动触发是用户的显式意图 ⇒ 即使自动开关关着也照跑（start 内部会标注「手动覆盖」）。
+    const st = await warmup.start(p, { cdpPort: cdp.port, sites: body.sites, force: body.force === true, source: 'manual' });
+    auditReq(req, 'warmup.start', 'profile', p.id, { sites: body.sites || null, force: body.force === true, status: st.status, relaunchedForCdp });
+    res.json({ ok: true, warmup: st, relaunchedForCdp });
   } catch (e) {
     // warmup.start 会拉起 python 子进程 / 探测依赖，失败必须回 4xx/5xx JSON，不能让前端轮询空转。
     res.status(500).json({ ok: false, error: String((e && e.message) || e).slice(0, 300) });

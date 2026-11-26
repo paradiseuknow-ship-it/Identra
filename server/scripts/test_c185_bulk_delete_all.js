@@ -256,7 +256,18 @@ ok('C6b App 显式传递清盘开关 deleteFiles', /deleteAllProfiles\(\{[^}]*\b
 ok('C7 确认按钮在未输入确认词时不可点',
   /disabled=\{purging \|\| purgeTyped\.trim\(\) !== PURGE_CONFIRM_WORD\}/.test(appSrc));
 // C189 同步：ProfilesTab 形参新增 onPurgeOrphans（残留清理入口），onRemoveAll 仍是必须项。
-ok('C8 ProfilesTab 收到 onRemoveAll', /onRemoveAll=\{openPurgeAll\}/.test(appSrc) && /onRemoveAll,\s*onPurgeOrphans,\s*notify\s*\}/.test(appSrc));
+// C223 同步（假红归属，不是能力回退）：原判据把形参表锚成「onRemoveAll, onPurgeOrphans, notify」
+// 三个**紧邻**字面量；C223 给 ProfilesTab 加了 onWarmup（环境卡片上的手动「养 Cookie」入口）
+// ⇒ 该正则必然不再匹配，而 onRemoveAll 从未停止传递、按钮也照旧接上。
+// 这类「同一对象多了个参数就判违规」的老化锚点在 C192/C1 已踩过一次（见该处注释）。
+// 改为「形参表内三个名字必须同时存在」（顺序不限、允许中间插项）：缺任一个仍然红，语义零放宽。
+const profilesTabSig = (appSrc.match(/export function ProfilesTab\(\{[^}]*\}\)/) || [''])[0];
+ok('C8 ProfilesTab 收到 onRemoveAll',
+  /onRemoveAll=\{openPurgeAll\}/.test(appSrc)
+  && /\bonRemoveAll\b/.test(profilesTabSig)
+  && /\bonPurgeOrphans\b/.test(profilesTabSig)
+  && /\bnotify\b/.test(profilesTabSig),
+  profilesTabSig.slice(0, 120));
 ok('C9 「全部删除」按钮仅在存在环境时出现',
   /\{profiles\.length > 0 && \(\s*<button onClick=\{onRemoveAll\}/.test(appSrc));
 ok('C10 弹窗展示数量与运行中数量（不盲删）',

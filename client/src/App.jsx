@@ -274,6 +274,21 @@ export default function App() {
     try { await api.stop(id); notify('已停止'); await loadProfiles(); }
     catch (e) { notify(e.message, false); }
   };
+  // C223：手动养一轮 Cookie。这是显式意图 ⇒ 带 force 绕过「环境已成熟」判定，
+  // 且即使「自动养 Cookie」开关关着也照跑（后端对 manual 来源不做开关拦截）。
+  const warmupNow = async (id) => {
+    try {
+      const r = await api.runWarmup(id, { force: true });
+      const w = r && r.warmup;
+      // 开关关着 ⇒ 启动没开 CDP 端口，后端为此把环境带端口重启了一次（浏览器窗口会重开）。
+      // 必须如实说一声，否则用户只会看到浏览器莫名其妙闪一下。
+      if (r && r.relaunchedForCdp) notify('已为该环境开启接管端口（浏览器已重启），正在后台养 Cookie');
+      if (isWarmupRunning(w)) { notify('已在后台开始养 Cookie，完成后提示'); pollWarmup(id); }
+      else if (w && w.status === 'done') notify('养 Cookie 已完成');
+      else if (w && w.reason) notify(w.reason, false);
+      else notify('已提交养 Cookie 请求');
+    } catch (e) { notify('养 Cookie 失败: ' + e.message, false); }
+  };
   // C74：duplicate 补 try/catch（C70 D3 同族）——复制失败此前是 unhandled rejection，
   //      用户零反馈、列表不刷新；对齐 launch/stop 的错误处理口径。
   const duplicate = async (id) => {
@@ -524,6 +539,7 @@ export default function App() {
                   onDuplicate={duplicate} onRemove={remove} onView={setViewingId}
                   onRotate={rotate} onExport={exportProfiles} onImport={importProfiles}
                   onExportCookies={exportCookies} onRemoveAll={openPurgeAll} onPurgeOrphans={scanOrphans}
+                  onWarmup={warmupNow}
                   notify={notify} onBatch={() => setBatch({ count: 5, namePrefix: '批量配置' })}
                 />
               )}
@@ -731,7 +747,7 @@ export default function App() {
 // C74：具名导出 ProfilesTab —— 守护测试（test_c74）SSR 探针需零浏览器渲染运行中配置态；
 // 对 Vite 构建零影响（default 导出 App 不变）。
 // UI 重构：Browser Profiles 成为清晰核心资源 —— 分组卡 + 运行态前置 + 指纹细节收敛到一行摘要。
-export function ProfilesTab({ profiles, proxies, runtime, onAdd, onEdit, onLaunch, onStop, onDuplicate, onRemove, onView, onRotate, onExport, onImport, onExportCookies, onBatch, onRemoveAll, onPurgeOrphans, notify }) {
+export function ProfilesTab({ profiles, proxies, runtime, onAdd, onEdit, onLaunch, onStop, onDuplicate, onRemove, onView, onRotate, onExport, onImport, onExportCookies, onBatch, onRemoveAll, onPurgeOrphans, onWarmup, notify }) {
   const [integrity, setIntegrity] = useState(null); // { id, report } | null
   const [checkingId, setCheckingId] = useState(null);
 
@@ -807,6 +823,7 @@ export function ProfilesTab({ profiles, proxies, runtime, onAdd, onEdit, onLaunc
               {items.map((p) => <ProfileCard key={p.id} p={p} rt={runtime && runtime[p.id]} fmtUptime={fmtUptime}
                 onView={onView} onStop={onStop} onExportCookies={onExportCookies} onLaunch={onLaunch}
                 onEdit={onEdit} onDuplicate={onDuplicate} onRotate={onRotate} onRemove={onRemove}
+                onWarmup={onWarmup}
                 runIntegrity={runIntegrity} checkingId={checkingId} />)}
             </div>
           </div>
@@ -841,7 +858,7 @@ export function ProfilesTab({ profiles, proxies, runtime, onAdd, onEdit, onLaunc
   );
 }
 
-function ProfileCard({ p, rt, fmtUptime, onView, onStop, onExportCookies, onLaunch, onEdit, onDuplicate, onRotate, onRemove, runIntegrity, checkingId }) {
+function ProfileCard({ p, rt, fmtUptime, onView, onStop, onExportCookies, onLaunch, onEdit, onDuplicate, onRotate, onRemove, onWarmup, runIntegrity, checkingId }) {
   return (
     <div className={`card card-hover p-4 ${p.running ? 'border-emerald-900/40' : ''}`}>
       <div className="flex items-start justify-between">
@@ -868,6 +885,13 @@ function ProfileCard({ p, rt, fmtUptime, onView, onStop, onExportCookies, onLaun
           {p.fingerprint.screen.width}×{p.fingerprint.screen.height} · {p.fingerprint.language} · {p.fingerprint.userAgent.slice(0, 40)}…
         </div>
       )}
+      {/* C223：单环境关掉「自动养 Cookie」时留一个显式标记 ——
+          否则用户只看到「启动之后什么都没发生」，会怀疑是预热坏了 */}
+      {p.autoWarmup === false && (
+        <div className="mt-2 text-[11px] text-amber-400/90" title="该环境启动后不会自动养 Cookie；可在「编辑」里改单环境开关，或在系统设置里改总开关">
+          启动后不自动养 Cookie
+        </div>
+      )}
       <div className="mt-2 text-[11px] text-slate-500">
         {p.vault?.locked ? (
           <span className="text-amber-400" title="数据以其他主密钥加密，重新录入后自动恢复">凭据已锁定（主密钥不匹配）— 编辑可重新录入</span>
@@ -882,6 +906,7 @@ function ProfileCard({ p, rt, fmtUptime, onView, onStop, onExportCookies, onLaun
             <button onClick={() => onLaunch(p.id)} className="btn btn-outline px-2.5 py-1 text-xs" title="重启浏览器实例：代理配置已变更时自动重建会话应用新代理（C197）">重启</button>
             <button onClick={() => onStop(p.id)} className="btn btn-outline px-2.5 py-1 text-xs hover:text-rose-300">停止</button>
             <button onClick={() => onExportCookies(p.id)} className="btn btn-outline px-2.5 py-1 text-xs" title="导出运行中浏览器的全部 Cookie（JSON）">Cookie</button>
+            <button onClick={() => onWarmup(p.id)} className="btn btn-outline px-2.5 py-1 text-xs" title="立即养一轮 Cookie：手动执行不受自动开关影响，且强制跳过「已成熟」判定">养 Cookie</button>
           </>
         ) : (
           <button onClick={() => onLaunch(p.id)} className="btn btn-primary px-2.5 py-1 text-xs">启动</button>

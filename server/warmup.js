@@ -32,6 +32,59 @@ const REPO_ROOT = path.resolve(__dirname, '..');
 const TOOL_DIR = path.join(REPO_ROOT, 'tools', 'cookie_warmup');
 const MAIN_PY = path.join(TOOL_DIR, 'main.py');
 
+// C223：自动「养 Cookie」的全局开关（系统设置里可关）。默认开 —— C221 的语义就是
+// 「启动环境就自动养」；关掉后 launch 既不预热、也**不再为该环境白开 CDP 调试端口**
+// （端口只为接管服务，不接管就没必要开，攻击面也更小）。
+// 优先级：FPB_WARMUP_AUTO=0（运维逃生阀，UI 不可覆盖）> 设置里保存的开关 > 默认开。
+// 落盘跟 dataRoot 走（FPB_DATA_DIR 会把回归隔离开，绝不污染产品数据根）；判定只在 getAuto 一处。
+const { dataRoot } = require('./dataRoot');
+const PREFS_FILE = process.env.FPB_WARMUP_PREFS_FILE
+  ? path.resolve(process.env.FPB_WARMUP_PREFS_FILE)
+  : path.join(dataRoot(), 'warmup_prefs.json');
+
+function readPrefs() {
+  try {
+    if (!fs.existsSync(PREFS_FILE)) return {};
+    const obj = JSON.parse(fs.readFileSync(PREFS_FILE, 'utf8'));
+    return obj && typeof obj === 'object' ? obj : {};
+  } catch (e) {
+    // 读坏按「未设置」处理（与 settings.readAll 的 fail-soft 展示面一致）；
+    // 写路径是 tmp+rename 原子写，正常不会读坏。
+    return {};
+  }
+}
+
+function writePrefs(obj) {
+  fs.mkdirSync(path.dirname(PREFS_FILE), { recursive: true });
+  const tmp = PREFS_FILE + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(obj, null, 2), 'utf8');
+  fs.renameSync(tmp, PREFS_FILE);
+}
+
+// 开关的唯一判定点。saved=null 表示「从未设置过」，UI 据此区分「默认开」与「显式开」。
+function getAuto() {
+  const envOff = String(process.env.FPB_WARMUP_AUTO || '') === '0';
+  const prefs = readPrefs();
+  const saved = prefs.auto === undefined || prefs.auto === null ? null : prefs.auto === true;
+  return {
+    auto: envOff ? false : (saved === null ? true : saved),
+    source: envOff ? 'env' : (saved === null ? 'default' : 'settings'),
+    envOverride: envOff,
+    saved,
+    updatedAt: prefs.updatedAt || null,
+    file: PREFS_FILE,
+  };
+}
+
+function setAuto(v) {
+  if (typeof v !== 'boolean') throw new Error('auto 必须是布尔值');
+  const prefs = readPrefs();
+  prefs.auto = v;
+  prefs.updatedAt = new Date().toISOString();
+  writePrefs(prefs);
+  return getAuto();
+}
+
 // CDP 端口从 9333 起顺延挑选空闲端口（只绑 127.0.0.1）。为什么需要它：
 // 预热脚本必须 connect_over_cdp 接管**产品启动的那个实例**，而端口是启动参数、
 // 无法热加 —— 所以端口必须在 launch 之前就定下来，再交给脚本。
@@ -228,7 +281,10 @@ function publicState(profileId) {
     running,
     // C222：skipped 的两种含义要分开 —— 'mature' 是「环境已经够成熟，跳过是好事」，
     // 其他 skipped 是「跑不了」（缺依赖 / 被关闭）。前端配色与文案依赖这个字段。
+    // C223：新增 'auto_off'（自动开关关闭导致未执行），前端走中性色提示，不按失败报红。
     skipKind: s.skipKind || null,
+    // C223：本次是「开关关着但用户手动触发」，结果页据此标注来源。
+    autoOffManualOverride: s.autoOffManualOverride === true,
     startedAt: s.startedAt || null,
     finishedAt: s.finishedAt || null,
     durationMs,
@@ -346,17 +402,24 @@ function resultHtml(profileId, state) {
   // C222：「已成熟 ⇒ 跳过」既不是完成也不是失败，标题与摘要要单独写，
   // 否则用户看到一个「完成 0/0 站」的页面会以为坏了。
   const matureSkip = state.skipKind === 'mature' || !!(r && r.skippedMature);
-  const title = matureSkip
-    ? '✅ 环境已成熟 · 无需重复预热'
-    : (ok
-        ? (r && r.okSites === r.totalSites ? '✅ Cookie 预热完成' : '✅ Cookie 预热完成（部分站点跳过）')
-        : '⚠️ Cookie 预热未完成');
-  const headline = (matureSkip && r)
-    ? '已有 Cookie ' + r.cookiesBefore + ' 条 / 域名 ' + r.domainsBefore + ' 个 · 用时 '
-      + fmtDuration((state.finishedAt || Date.now()) - state.startedAt)
-    : (r
-        ? r.okSites + '/' + r.totalSites + ' 站成功 · 用时 ' + fmtDuration((state.finishedAt || Date.now()) - state.startedAt)
-        : fmtDuration((state.finishedAt || Date.now()) - state.startedAt));
+  // C223：自动开关关闭导致的跳过 —— 也不是失败，标题直说「开关关着」，
+  // 免得用户以为是预热坏了、跑去查日志。
+  const autoOff = state.skipKind === 'auto_off';
+  const title = autoOff
+    ? '⏸ 自动养 Cookie 已关闭 · 本次未执行'
+    : (matureSkip
+        ? '✅ 环境已成熟 · 无需重复预热'
+        : (ok
+            ? (r && r.okSites === r.totalSites ? '✅ Cookie 预热完成' : '✅ Cookie 预热完成（部分站点跳过）')
+            : '⚠️ Cookie 预热未完成'));
+  const headline = autoOff
+    ? '启动环境时不再自动执行 · 需要时可在该环境手动点「养 Cookie」'
+    : ((matureSkip && r)
+        ? '已有 Cookie ' + r.cookiesBefore + ' 条 / 域名 ' + r.domainsBefore + ' 个 · 用时 '
+          + fmtDuration((state.finishedAt || Date.now()) - state.startedAt)
+        : (r
+            ? r.okSites + '/' + r.totalSites + ' 站成功 · 用时 ' + fmtDuration((state.finishedAt || Date.now()) - state.startedAt)
+            : fmtDuration((state.finishedAt || Date.now()) - state.startedAt)));
 
   const exit = r && r.exit;
   const exitLine = exit
@@ -405,6 +468,10 @@ function resultHtml(profileId, state) {
   const reasonLine = state.reason
     ? '<div class="warn">' + esc(state.reason) + '</div>'
     : '';
+  // C223：开关关着、这次却是手动触发的 ⇒ 明确标注来源，避免事后误判「开关没生效」。
+  const manualNote = (state.autoOffManualOverride && state.status !== 'skipped')
+    ? '<div class="row"><span class="k">本次来源</span><span class="v">手动触发（自动开关当前为关闭）</span></div>'
+    : '';
 
   return '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">'
     + '<title>Cookie 预热结果</title><style>'
@@ -447,12 +514,16 @@ function resultHtml(profileId, state) {
     + newDomains
     + fpLine
     + (siteRows && !matureSkip ? '<table><thead><tr><th>站点</th><th>结果</th><th>用时</th><th>Cookie</th><th>说明</th></tr></thead><tbody>' + siteRows + '</tbody></table>' : '')
+    + manualNote
     + reasonLine
-    + (matureSkip
-        ? '<div class="tip">本次没有访问任何站点 —— 重复预热既浪费代理流量，也会因为「同一环境反复访问同一批站」形成机械规律。'
-          + '需要强制补一轮（环境重置 / 长期闲置唤醒）：命令行加 <code>--force</code>，或在控制台点该环境的「养 Cookie」。</div>'
-        : '<div class="tip">Cookie 已写入该环境的 profile 目录（浏览器是持久化上下文），关闭窗口不会丢；'
-          + '本页只是本次预热的结果快照，不随之后浏览更新。详细报告在 tools/cookie_warmup/logs/。</div>')
+    + (autoOff
+        ? '<div class="tip">自动养 Cookie 的开关在「系统设置 → Cookie 养成」里；打开后下次启动环境会自动执行。'
+          + '本次是启动环境时被开关拦下的，没有访问任何站点、也没有写 Cookie。</div>'
+        : (matureSkip
+            ? '<div class="tip">本次没有访问任何站点 —— 重复预热既浪费代理流量，也会因为「同一环境反复访问同一批站」形成机械规律。'
+              + '需要强制补一轮（环境重置 / 长期闲置唤醒）：命令行加 <code>--force</code>，或在控制台点该环境的「养 Cookie」。</div>'
+            : '<div class="tip">Cookie 已写入该环境的 profile 目录（浏览器是持久化上下文），关闭窗口不会丢；'
+              + '本页只是本次预热的结果快照，不随之后浏览更新。详细报告在 tools/cookie_warmup/logs/。</div>'))
     + '</div></body></html>';
 }
 
@@ -538,6 +609,37 @@ function finish(profileId, state, code, extra) {
   pump();
 }
 
+// C223：「本次不自动养」的可观察终态。文案在这里生成（唯一事实源），start() 与 launch 路由共用 ——
+// 否则「开关关着」这件事在两条路径上会长出两套说法，排障时会互相矛盾。
+//   · 总开关/逃生阀关 ⇒ 文案指向「系统设置」或 FPB_WARMUP_AUTO（全局原因）
+//   · 总开关开着但单环境关 ⇒ 文案指向该环境的开关（局部原因）；两者排障方向完全不同
+function autoOffReason(profileAutoWarmup) {
+  const autoState = getAuto();
+  if (!autoState.auto) {
+    return autoState.source === 'env'
+      ? '自动养 Cookie 已通过环境变量 FPB_WARMUP_AUTO=0 关闭'
+      : '自动养 Cookie 已在「系统设置」中关闭（启动环境时不再自动执行；需要时可在该环境上手动点「养 Cookie」）';
+  }
+  if (profileAutoWarmup === false) {
+    return '该环境的「启动后自动养 Cookie」已关闭（可在环境「编辑 → 启动时行为」中打开；需要时也可手动点「养 Cookie」）';
+  }
+  return '自动养 Cookie 当前为关闭状态';
+}
+
+// 写入 auto_off 终态（不 spawn、不探测依赖、不开端口）。
+// ★ 绝不覆盖正在跑的预热：那是另一个进程的活，覆盖状态会让它结束后把结果写丢。
+function setAutoOff(profileId, reason) {
+  if (isRunning(profileId)) return publicState(profileId);
+  runners.set(profileId, {
+    status: 'skipped',
+    skipKind: 'auto_off',
+    reason: reason || autoOffReason(null),
+    startedAt: Date.now(),
+    finishedAt: Date.now(),
+  });
+  return publicState(profileId);
+}
+
 async function start(profile, opts = {}) {
   const id = profile && profile.id;
   if (!id) throw new Error('warmup.start 需要 profile');
@@ -545,14 +647,16 @@ async function start(profile, opts = {}) {
   // 幂等：已在跑就直接返回当前状态（这就是「防递归」的第二道防线）
   if (cur && cur.status === 'running') return publicState(id);
 
-  if (String(process.env.FPB_WARMUP_AUTO || '') === '0') {
-    runners.set(id, {
-      status: 'skipped',
-      reason: '自动预热已通过 FPB_WARMUP_AUTO=0 关闭',
-      startedAt: Date.now(),
-      finishedAt: Date.now(),
-    });
-    pump(); // 本次没跑起来（被配置停用），队列里后面的必须继续 —— 否则永久卡住
+  // C223：自动开关的唯一拦截点。
+  //   手动（source='manual'，即用户点「养 Cookie」或调 POST /warmup）是显式意图 ⇒ 开关关着也照跑，
+  //   只在状态里标注「本次为手动覆盖」；自动路径（launch 触发）关着就直接 skipped，一个站都不访问。
+  //   opts.autoWarmup === false 表示「调用方已判定本次不该自动养」（总开关关 或 该环境单开关关），
+  //   由 launch 路由传入 —— 判定仍在路由一处，这里只负责落状态。
+  const autoState = getAuto();
+  const manual = opts.source === 'manual' || opts.manual === true;
+  if (!manual && (opts.autoWarmup === false || !autoState.auto)) {
+    setAutoOff(id, autoOffReason(opts.autoWarmup === false ? false : null));
+    pump(); // 本次没跑起来（被开关停用），队列里后面的必须继续 —— 否则永久卡住
     return publicState(id);
   }
 
@@ -579,6 +683,9 @@ async function start(profile, opts = {}) {
     _finished: false,
     _cancelled: false,
     _timer: null,
+    // C223：能走到这里而开关是关的，只可能是手动触发（自动路径已在上面直接 skipped）⇒
+    // 标注「本次是手动覆盖」，结果页/回执据此说明，避免事后误判「开关没生效」。
+    autoOffManualOverride: !autoState.auto,
   };
   runners.set(id, state);
 
@@ -721,4 +828,11 @@ module.exports = {
   onBrowserStopped,
   normalizeResult,
   resultHtml,
+  // C223：自动养 Cookie 的全局开关（设置面板读写；判定唯一入口）
+  getAuto,
+  setAuto,
+  // C223：「本次不自动养」的文案与终态（start 与 launch 路由共用，避免两套说法）
+  autoOffReason,
+  setAutoOff,
+  PREFS_FILE,
 };

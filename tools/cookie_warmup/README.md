@@ -96,7 +96,7 @@ tools/cookie_warmup/
 行为区间都在 `config.py`：`SITES_PER_RUN = (3, 4)`、`SITE_STAY_SECONDS = (30.0, 60.0)`、
 `SCROLL_ROUNDS = (2, 4)`。
 
-## 自动运行（C221，默认开启）
+## 自动运行（C221 默认开；C223 起可一键关掉）
 
 在控制台点「启动」时，服务端会自动挑一个空闲 CDP 端口、启动环境、然后**在后台**跑这个脚本（默认 3~4 个站点），你不需要打开终端。
 
@@ -105,15 +105,38 @@ tools/cookie_warmup/
   `✅ Cookie 预热完成 · 3/3 站` + `Cookie 188 → 201（+13）｜新增域名 3 个`，8 秒后自动消失，可手动关闭。
 - **环境已成熟**（C222）：结果页显示「✅ 环境已成熟 · 无需重复预热」，Toast 绿色，绿色一行 6 秒消失。
 - **失败 / 跳过**：同样有回执（红色 + 具体原因），浏览器里也会打开结果页说明哪一站为什么没成。
+- **自动养 Cookie 已关闭**（C223）：一个站都不访问、**也不发 Toast**（配置状态不是事件）；
+  手动点「养 Cookie」时若总开关是关的，结果页会额外标一行「本次来源：手动触发（自动开关当前为关闭）」。
 
-开关与查询：
+### 开关（C223）：三层，优先级从高到低
+
+| 层级 | 位置 | 关掉后的效果 |
+|---|---|---|
+| ① 运维逃生阀 | 环境变量 `FPB_WARMUP_AUTO=0` | 全局强制不自动养；**界面上的开关会被禁用并说明**，UI 不可覆盖。只有精确的 `0` 生效（`false` 不算）。 |
+| ② 全局开关（落盘） | 控制台「系统设置 → Cookie 养成」／`PUT /api/warmup/settings` body `{"auto":false}` | 所有环境启动都不自动养。状态存 `data/warmup_prefs.json`（`FPB_DATA_DIR` 可重定向），`tmp+rename` 原子写，重启后仍生效。 |
+| ③ 单环境开关 | 环境「编辑 → 启动时行为 → 启动后自动养 Cookie」／`PUT /api/profiles/:id` body `{"autoWarmup":false}` | 只有该环境不自动养。**缺省 = 开**，只有显式 `false` 才关（避免「没存过 = 关」的误判）。 |
+
+②与③是**「与」关系**：任一关闭都不自动执行。读当前值：`GET /api/warmup/settings`
+返回 `{auto, source: 'env'|'settings'|'default', envOverride, saved, updatedAt}` —— `source='default'` 表示从没设置过（默认开），
+UI 用它区分「默认开」和「你显式开过」。
+
+关掉时**不只是跳过脚本**：`launch` 也不再为该环境挑 `--remote-debugging-port`
+（端口只为「被外部脚本接管」服务，不接管就没必要在本地多监听一个调试端口）。
+同时会把预热状态写成**可观察终态** `skipped / skipKind='auto_off'`（而不是沿用上一次的 `done`/`cancelled`），
+否则关掉开关后仍会看到「Cookie 预热已完成」，会误判开关没生效。
+
+手动触发是**显式意图**，不受开关拦截（开关关着点「养 Cookie」照跑）。
+
+调用与查询：
 
 | 目的 | 做法 |
 |---|---|
-| 单个环境默认不预热 | 该 profile 里设 `autoWarmup: false`（`PUT /api/profiles/:id`） |
-| 全局停用 | 环境变量 `FPB_WARMUP_AUTO=0` |
+| 单个环境默认不预热 | `PUT /api/profiles/:id` body `{"autoWarmup":false}` |
+| 全局停用（持久） | 系统设置面板的开关，或 `PUT /api/warmup/settings` `{"auto":false}` |
+| 全局停用（临时/运维） | 环境变量 `FPB_WARMUP_AUTO=0`（重启服务即恢复） |
+| 查开关当前值 | `GET /api/warmup/settings` |
 | 查进度 | `GET /api/browser/:id/warmup` |
-| 手动再跑一轮 | `POST /api/browser/:id/warmup`（body 可带 `{"sites":5}`） |
+| 手动再跑一轮（开关关着也可用） | `POST /api/browser/:id/warmup`（body 可带 `{"sites":5}`） |
 | 忽略成熟判定强制跑 | `POST /api/browser/:id/warmup`，body 带 `{"force":true}` |
 | 取消 | `POST /api/browser/:id/warmup/cancel`（已审计 `warmup.cancel`） |
 
@@ -123,7 +146,11 @@ tools/cookie_warmup/
   依赖缺失时预热状态是 `skipped` 并给出原因，**不影响环境启动**。
 - 「自动预热」只挂在 HTTP 的 `POST /browser/:id/launch` 上。**AI 任务（runtime/engine）直接调 `browserManager.launch`，不会触发它** —— 任务要的是精确操作，不该被后台浏览抢带宽。
 - **全局并发 = 1**：同时预热多个环境会互相抢代理带宽、反而每站都更容易超时，所以后启动的会排队（状态 `queued`），前一个结束自动接上。实测两个环境各 1 站：先到 76s 完成，后到排队 70s 后接上、66s 完成，均 1/1 成功。
-- 预热必须接管产品启动的那个实例，而 CDP 端口是启动参数、无法热加 ⇒ 开着自动预热的环境一定带调试端口（只绑 127.0.0.1）。手动 `POST /warmup` 时若会话没有端口，接口会明确报错让你重启环境，而不是静默失败。
+  排队中的环境若在开跑前开关被关掉，会按新开关丢弃（`skipped` / `skipKind='auto_off'`），**不会永远卡在 `queued`**。
+- 预热必须接管产品启动的那个实例，而 CDP 端口是启动参数、无法热加 ⇒ **开着自动预热**的环境一定带调试端口（只绑 127.0.0.1）；关掉后不再开。
+  关掉后手动点「养 Cookie」时若当前会话没有端口，接口会**自动带端口重启该环境**再接管
+  （响应回传 `relaunchedForCdp: true`，浏览器窗口会重开一次）—— 这样「手动不受开关影响」才是真的，
+  而不是把用户顶在「要端口 → 得去打开开关 → 打开后还得手动重启」的死循环里。
 - 结果页是**快照**，Cookie 本体由 Chromium 异步 flush 到 profile 目录，关窗口不会丢。
 
 ## 安装
@@ -219,6 +246,12 @@ CUSTOM_WS_JSON_PATH = "data.ws.puppeteer"
 
 ## 常见问题
 
+- **我不想让它自动养，怎么彻底关掉**（C223）：控制台「系统设置 → Cookie 养成」关掉总开关，
+  或只关某个环境（编辑环境 → 启动时行为）。关掉后启动环境既不预热、也不再开 CDP 调试端口；
+  手动点「养 Cookie」仍可临时跑一轮。运维侧想一刀切用 `FPB_WARMUP_AUTO=0`（界面会显示为「被环境变量强制关闭」）。
+- **开关明明是开的，为什么这次没养**：`GET /api/warmup/settings` 看 `source`/`envOverride`，
+  再看该环境的 `autoWarmup` 是否为 `false`（两者是「与」关系），以及 `GET /api/browser/:id/warmup`
+  的 `skipKind` —— `mature` 是「环境已成熟跳过」（正常），`auto_off` 是「开关关着没执行」。
 - **明明点的是「预热」，结果说「环境已成熟，已自动跳过」**：这是 C222 的防重复逻辑，
   当前环境 Cookie ≥ 100 且域名 ≥ 30。要真的跑一轮就加 `--force`（或接口 body `{"force":true}`）。
 - **想让它每次都跑，不看阈值**：把 `sites_config.json` 的 `matureCheck` 调高，或调用时恒带 `force`。
