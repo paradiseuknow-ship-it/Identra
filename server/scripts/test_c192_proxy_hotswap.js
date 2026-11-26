@@ -134,7 +134,18 @@ function makeProfile(over) {
   // ---------------- C 接线层 ----------------
   console.log('\n--- C 路由接线（口径唯一）---');
   const idxSrc = fs.readFileSync(path.join(__dirname, '..', 'index.js'), 'utf8');
-  ok('C1 launch 路由回传 proxySwitched', /res\.json\(\{\s*ok:\s*true,\s*running:\s*true,\s*proxySwitched\s*\}\)/.test(idxSrc), 'missing');
+  // C221 修（假红归属）：原判据是「整行字面全等」`res.json({ ok:true, running:true, proxySwitched })`。
+  // C218 给 launch 响应追加 envHealth/launchSummary、C220 追加 cdp 之后，这一行必然不再全等 ⇒
+  // 该守护从 C218 起就是红的（`git show 5fcbbc4:server/index.js` 里同样是红），而
+  // proxySwitched 从未停止回传 —— 属字面锚点老化，不是能力回退。
+  // 改为「在 launch 路由那一段代码里，res.json 必须带 proxySwitched 字段」：语义零放宽
+  // （字段缺失仍然红），但不再把「同一对象多了字段」判成违规。
+  const launchSeg = idxSrc.slice(
+    idxSrc.indexOf("browserRouter.post('/browser/:id/launch'"),
+    idxSrc.indexOf("browserRouter.get('/browser/:id/cdp'"),
+  );
+  ok('C1 launch 路由回传 proxySwitched',
+    launchSeg.length > 500 && /res\.json\(\{\s*ok:\s*true,[^}]*proxySwitched/.test(launchSeg), 'missing');
   ok('C2 launch 路由读取 consumeProxyRelaunched', idxSrc.includes('browserManager.consumeProxyRelaunched('), 'missing');
   ok('C3 PUT 路由在落库前取旧代理签名', /prevProxySig\s*=\s*browserManager\.proxySignature\(/.test(idxSrc), 'missing');
   ok('C4 restartRequired 依赖运行态', /restartRequired\s*=\s*proxyChanged\s*&&\s*browserManager\.isRunning\(/.test(idxSrc), 'missing');

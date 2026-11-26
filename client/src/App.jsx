@@ -1,6 +1,7 @@
-import React, { useEffect, useState, useCallback } from 'react';
+import React, { useEffect, useState, useCallback, useRef } from 'react';
 import api, { getAuthToken, setAuthToken } from './api';
 import { toastBus } from './lib/toastBus.mjs';
+import { buildWarmupToast, isWarmupRunning, WARMUP_FINAL_STATES } from './lib/warmupToast.mjs';
 import { useEscapeClose } from './lib/useEscapeClose.mjs';
 import ProfileEditor from './components/ProfileEditor';
 import ProxyPanel from './components/ProxyPanel';
@@ -55,6 +56,7 @@ function buildLaunchToast(summary) {
     : '使用手动配置参数（已通过一致性校验）';
   return { msg, detail };
 }
+
 
 // —— 导航信息架构（C86 AI Workspace 壳层 + C93 PREMIUM REFINEMENT）——
 // 四分组：WORKSPACE / AUTOMATION / INSIGHTS / SYSTEM。
@@ -206,6 +208,39 @@ export default function App() {
     return () => { alive = false; clearInterval(h); };
   }, [tab]);
 
+  // —— C221：Cookie 预热进度轮询 ——
+  // 为什么用轮询而不是 SSE：预热是「一次性后台任务」，前端只需要知道终态；轮询实现小、
+  // 断线自愈，服务重启后也只是多试几次。间隔 5 秒（预热是分钟级的，没必要更密）。
+  // 用 ref 存 timer：同一 profile 再次启动时先清旧轮询，避免两条链并行 → 同一条提示弹两次。
+  const warmupPolls = useRef({});
+  const stopWarmupPoll = (id) => {
+    const t = warmupPolls.current[id];
+    if (t) { clearTimeout(t); delete warmupPolls.current[id]; }
+  };
+  const pollWarmup = (id) => {
+    stopWarmupPoll(id);
+    let ticks = 0;
+    const tick = async () => {
+      ticks += 1;
+      if (ticks > 330) { delete warmupPolls.current[id]; return; } // ≈27 分钟；服务端另有硬超时兜底
+      let r = null;
+      try { r = await api.warmup(id); } catch (e) { /* 网络抖动 / 服务重启 ⇒ 静默重试 */ }
+      const w = r && r.warmup;
+      if (w && WARMUP_FINAL_STATES.indexOf(w.status) >= 0) {
+        delete warmupPolls.current[id];
+        const tst = buildWarmupToast(w);
+        if (tst) toastBus.emit(tst.msg, tst.ok, { detail: tst.detail, durationMs: tst.durationMs });
+        return;
+      }
+      warmupPolls.current[id] = setTimeout(tick, 5000);
+    };
+    warmupPolls.current[id] = setTimeout(tick, 5000);
+  };
+  useEffect(() => () => {
+    // 卸载时清空所有轮询定时器（避免定时器泄漏 / 卸载后 setState）
+    Object.keys(warmupPolls.current).forEach((k) => stopWarmupPoll(k));
+  }, []);
+
   const launch = async (id) => {
     try {
       const r = await api.launch(id);
@@ -224,6 +259,12 @@ export default function App() {
         // C192：代理改过之后点启动，服务端会自动重建会话应用新代理 —— 必须说清楚，
         // 否则用户仍以为"要手动停止再启动才生效"。（与上面的体检回执并存，不互相覆盖）
         if (r && r.proxySwitched) notify('代理已变更，已自动重启并应用新代理');
+      }
+      // C221：启动后自动养 Cookie（后端已在后台拉起）。这里只报一声并开始轮询终态；
+      // 完成/失败时再给一次两行回执（绿色「✅ Cookie 预热完成 · N/M 站」/ 红色原因）。
+      if (isWarmupRunning(r && r.warmup)) {
+        notify('已在后台开始养 Cookie，完成后提示');
+        pollWarmup(id);
       }
       await loadProfiles();
     }

@@ -39,6 +39,7 @@ const identity = require('./identity'); // CAP-O1：User/Workspace/RBAC 身份�
 const audit = require('./audit'); // CAP-O2：独立安全审计流
 const fpTemplates = require('./fpTemplates'); // CAP-A1：指纹模板库
 const proxyPool = require('./proxyPool'); // CAP-B1：代理池健康度与轮换
+const warmup = require('./warmup'); // C221：启动后自动 Cookie 预热（外部 Python 进程编排）
 
 const app = express();
 const PORT = process.env.PORT || 8787;
@@ -875,6 +876,20 @@ browserRouter.post('/browser/:id/launch', async (req, res) => {
       cdpPort = browserManager.normalizeCdpPort(rawPort);
       if (!cdpPort) return res.status(400).json({ ok: false, error: 'cdpPort 非法：需 1024-65535 的整数' });
     }
+    // C221：启动后是否自动养 Cookie。
+    //   优先级：请求体 autoWarmup（显式）> 请求体 noAutoWarmup（脚本自调用）> profile.autoWarmup > 默认开。
+    //   默认开是用户要的语义（「每次启动环境后自动养」）；要关就把 profile.autoWarmup 置 false，
+    //   或用环境变量 FPB_WARMUP_AUTO=0 全局停用。任何情况下预热失败/缺依赖都不影响启动结果。
+    const body = req.body || {};
+    const autoWarmup = body.autoWarmup !== undefined
+      ? !!body.autoWarmup
+      : (body.noAutoWarmup === true ? false : p.autoWarmup !== false);
+    if (autoWarmup && !cdpPort) {
+      // 端口必须在 launch**之前**定下来：--remote-debugging-port 是启动参数、无法热加。
+      // 若等启动完再挑，预热脚本 connect 时端口不一致会让服务端重建会话 —— 等于刚启动
+      // 的浏览器被关掉重启一遍（用户看到窗口闪一下）。
+      cdpPort = await warmup.ensureCdpPort(p.id);
+    }
     await browserManager.launch(p, proxies, { remoteDebuggingPort: cdpPort });
     // C192：本次启动是否因代理配置变更而自动重建过 —— 必须回传，否则用户无法分辨
     // 「用了新代理」还是「仍卡在旧代理的错误页」。
@@ -889,14 +904,25 @@ browserRouter.post('/browser/:id/launch', async (req, res) => {
     // C220：回传 CDP 端点（含代查的 webSocketDebuggerUrl），外部脚本照此 connect_over_cdp。
     // 未请求端口 / 会话不带端口 ⇒ null，脚本自行走「无端口」分支。
     const cdp = await browserManager.describeCdp(p.id);
+    // C221：启动成功 ⇒ 立刻在后台拉起 Cookie 预热（fire-and-forget）。
+    // 为什么不 await：预热本身 3~5 分钟，启动响应绝不能被它拖住；前端拿到
+    // status='running' 后轮询 GET /browser/:id/warmup 即可（start 内部幂等）。
+    let warmupState = warmup.status(p.id);
+    if (autoWarmup) {
+      warmup.start(p, { cdpPort: (cdp && cdp.port) || cdpPort, sites: body.warmupSites })
+        .then((st) => { warmupState = st; })
+        .catch((e) => console.warn('[warmup] 拉起失败（已忽略，不影响启动）:', e && e.message));
+      warmupState = (warmupState && warmupState.status === 'running') ? warmupState : { status: 'starting', running: true };
+    }
     auditReq(req, 'browser.launch', 'profile', p.id, {
       name: p.name,
       proxySwitched,
       envStatus: envHealth ? envHealth.status : null,
       ipType: launchSummary ? launchSummary.ipType : null,
       cdpPort: cdp ? cdp.port : null,
+      warmup: autoWarmup ? 'auto' : 'off',
     });
-    res.json({ ok: true, running: true, proxySwitched, envHealth, launchSummary, cdp });
+    res.json({ ok: true, running: true, proxySwitched, envHealth, launchSummary, cdp, warmup: warmupState });
   } catch (e) {
     res.status(500).json({ ok: false, error: String(e.message || e).slice(0, 300) });
   }
@@ -912,11 +938,57 @@ browserRouter.get('/browser/:id/cdp', async (req, res) => {
   const cdp = await browserManager.describeCdp(p.id);
   res.json({ ok: true, cdp });
 });
-browserRouter.post('/browser/:id/stop', async (req, res) => {  try {
+// C221：Cookie 预热状态查询 —— 前端启动后轮询到终态才给用户最终提示。
+// 语义：从未跑过 ⇒ status='idle'（不是错误）；浏览器已关也照实回答，因为「上次预热结果」
+// 是独立于当前浏览器存活的事实，不该因为关了窗口就消失。
+browserRouter.get('/browser/:id/warmup', (req, res) => {
+  const p = db.getProfile(req.params.id);
+  if (!p) return res.status(404).json({ error: 'not found' });
+  if (!guardProfile(res, req.identityUser, p, 'profile:use')) return;
+  res.json({ ok: true, warmup: warmup.status(p.id), runtime: warmup.runtimeInfo() });
+});
+// C221：手动再跑一轮预热（不改 profile 的自动开关）。
+// 用途：自动预热当时被判 skipped（如依赖刚装好）、或想给当前环境再补一轮 Cookie。
+browserRouter.post('/browser/:id/warmup', async (req, res) => {
+  const p = db.getProfile(req.params.id);
+  if (!p) return res.status(404).json({ error: 'not found' });
+  if (!guardProfile(res, req.identityUser, p, 'profile:use')) return;
+  if (!browserManager.isRunning(p.id)) {
+    return res.status(400).json({ ok: false, error: '浏览器未运行：预热必须接管一个已启动的环境（先启动再预热）' });
+  }
+  if (warmup.isRunning(p.id)) return res.json({ ok: true, warmup: warmup.status(p.id), alreadyRunning: true });
+  warmup.resetProbe(); // 用户可能刚 pip install 完依赖，手动触发时重新探测
+  const cdp = await browserManager.describeCdp(p.id);
+  if (!cdp || !cdp.port) {
+    // 端口是启动参数、无法热加 ⇒ 必须重启环境。明确拒绝，不静默失败（否则脚本会去连
+    // 一个没人监听的端口，表现成「莫名 ECONNREFUSED」）。
+    return res.status(400).json({
+      ok: false,
+      error: '当前会话未开启 CDP 调试端口，无法被接管。请先停止该环境再重新启动（自动预热会自动挑端口）',
+    });
+  }
+  const sites = (req.body || {}).sites;
+  const st = await warmup.start(p, { cdpPort: cdp.port, sites });
+  auditReq(req, 'warmup.start', 'profile', p.id, { sites: sites || null, status: st.status });
+  res.json({ ok: true, warmup: st });
+});
+// C221：取消进行中的预热（只终止脚本，不动浏览器、不清已写入的 Cookie）。
+browserRouter.post('/browser/:id/warmup/cancel', (req, res) => {
+  const p = db.getProfile(req.params.id);
+  if (!p) return res.status(404).json({ error: 'not found' });
+  if (!guardProfile(res, req.identityUser, p, 'profile:use')) return;
+  const ok = warmup.cancel(p.id);
+  res.json({ ok, warmup: warmup.status(p.id) });
+});
+browserRouter.post('/browser/:id/stop', async (req, res) => {
+  try {
     const p = db.getProfile(req.params.id);
     if (!p) return res.status(404).json({ error: 'not found' });
     if (!guardProfile(res, req.identityUser, p, 'profile:use')) return;
     await browserManager.close(req.params.id);
+    // C221：浏览器一关，进行中的预热就必须停下并释放端口记录 —— 否则脚本会在一个
+    // 已经消失的浏览器上继续跑，每站白等 30 秒超时，还把端口标记留着。
+    warmup.onBrowserStopped(p.id);
     auditReq(req, 'browser.stop', 'profile', p.id, {});
     res.json({ ok: true, running: false });
   } catch (e) {

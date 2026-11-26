@@ -70,6 +70,10 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--shot", action="store_true", default=cfg.SCREENSHOT_EACH_SITE, help="每站截图")
     p.add_argument("--reuse-tab", action="store_true", default=cfg.REUSE_FIRST_TAB,
                    help="复用启动落地页那个标签（默认另开专用标签）")
+    # C221：给「产品内自动预热」用的机器可读出口。服务端 spawn 本脚本后读这个文件，
+    # 把结论渲染成结果页与前端提示；人肉跑时不传，行为与之前完全一致。
+    p.add_argument("--json-out", default=None,
+                   help="额外把汇总报告写一份到这个绝对路径（供调用方程序化读取）")
     return p.parse_args()
 
 
@@ -323,6 +327,19 @@ def main() -> int:
         print(f"报告：{report_path}")
     except Exception as e:
         print(f"[警告] 报告写入失败：{e}")
+
+    # C221：调用方（产品服务端）要的机器可读副本。失败不提升为任务失败——
+    # 浏览本身已经完成、Cookie 已经落盘，报告写不出来只是可观测性缺失。
+    if args.json_out:
+        try:
+            out_abs = os.path.abspath(args.json_out)
+            out_dir = os.path.dirname(out_abs)
+            if out_dir:
+                os.makedirs(out_dir, exist_ok=True)
+            with open(out_abs, "w", encoding="utf-8") as f:
+                json.dump(report, f, ensure_ascii=False, indent=2)
+        except Exception as e:
+            print(f"[警告] --json-out 写入失败：{e}")
 
     if exit_code == 0 and ok_count == 0:
         exit_code = 1

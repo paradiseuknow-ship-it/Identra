@@ -120,7 +120,10 @@ class IdentraAdapter(BaseAdapter):
     name = "identra"
 
     def start(self, cdp_port: Optional[int] = None) -> CdpEndpoint:
-        body: Dict[str, Any] = {}
+        # C221：本脚本自己就是「预热」的执行体。若服务端在 launch 后自动拉起预热，
+        # 而这里又不声明，就成了「启动→预热→启动→预热」的无限递归。
+        # noAutoWarmup 是这条链路的第一道防线（服务端另有「同 profile 只跑一个」的锁）。
+        body: Dict[str, Any] = {"noAutoWarmup": True}
         if cdp_port:
             # 关键：把 CDP 端口作为「启动参数」交给服务端。服务端会在 args 里加
             # --remote-debugging-port，并在响应里回传代查好的 webSocketDebuggerUrl。

@@ -149,6 +149,10 @@ export const api = {
   // 例外：/stream 是 EventSource（无法附带 header），保留内联，边界记录于 BrowserViewer。）
   launch: (id) => req('POST', '/browser/' + id + '/launch'),
   stop: (id) => req('POST', '/browser/' + id + '/stop'),
+  // C221：启动后自动 Cookie 预热的进度查询 / 手动重跑 / 取消
+  warmup: (id) => req('GET', '/browser/' + id + '/warmup'),
+  runWarmup: (id, sites) => req('POST', '/browser/' + id + '/warmup', { sites }),
+  cancelWarmup: (id) => req('POST', '/browser/' + id + '/warmup/cancel'),
   // C194：内核版本检测 / 定期检查 / 触发官方更新器
   getEngineStatus: (force) => req('GET', '/system/engine' + (force ? '?force=1' : '')),
   checkEngine: () => req('POST', '/system/engine/check'),

@@ -1,0 +1,687 @@
+// C221：启动后自动「Cookie 预热」——把 tools/cookie_warmup 从「要手动跑的脚本」
+// 变成「启动环境就自动执行的一环」，并在完成后给出可视回执（浏览器内结果页 + 前端 Toast）。
+//
+// 为什么执行体仍是外部 Python 进程，而不是在 Node 里重写一遍：
+//   预热 = 拟人化浏览（贝塞尔鼠标轨迹、滚轮分轮、跨 frame 的 CMP 处理、站内链接聚类过滤）。
+//   这套行为在 Python 侧已经调通并有真实数据（54→195 条 Cookie / 18→67 域名 / 重启后仍在）。
+//   在 Node 里重写等于把行为逻辑与维护面翻倍，收益为 0。本模块只做四件事：
+//   挑端口 → 起进程 → 收尾解析 → 把结构化结果交回产品（页面 / 接口）。
+//
+// 三条硬约束（都是踩过的）：
+//   ① 子进程必须 --keep-open：预热结束绝不能关掉用户刚启动的浏览器（Cookie 由 Chromium
+//      异步 flush 落盘，且用户可能马上要接着用这个窗口）。
+//   ② 子进程自己也会 POST launch（要拿 CDP 端点），必须带 noAutoWarmup=true，
+//      否则就是「启动 → 预热 → 启动 → 预热」的无限递归。本模块另有「同 profile 只跑一个」
+//      的锁作为第二道防线（第一道在路由层，第二道在这里）。
+//   ③ 子进程输出不能无界累积：只保留尾部 N 行。结果页要的是结论，不是全量日志；
+//      日志全量已在 tools/cookie_warmup/logs/*.json 里。
+//
+// 边界（如实登记）：
+//   · 依赖系统 Python + playwright/requests。缺失时状态为 skipped 并带原因，
+//     **不会**影响环境启动本身（启动成功就是成功，预热是增强项）。
+//   · 结果只在本进程内存态，服务重启后回到 idle；历史明细看 logs 目录。
+'use strict';
+
+const { spawn, spawnSync } = require('child_process');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const net = require('net');
+
+const REPO_ROOT = path.resolve(__dirname, '..');
+const TOOL_DIR = path.join(REPO_ROOT, 'tools', 'cookie_warmup');
+const MAIN_PY = path.join(TOOL_DIR, 'main.py');
+
+// CDP 端口从 9333 起顺延挑选空闲端口（只绑 127.0.0.1）。为什么需要它：
+// 预热脚本必须 connect_over_cdp 接管**产品启动的那个实例**，而端口是启动参数、
+// 无法热加 —— 所以端口必须在 launch 之前就定下来，再交给脚本。
+const CDP_PORT_BASE = 9333;
+const CDP_PORT_SPAN = 60;
+
+// 单次预热的最长容忍时间。3 站实测 3~5 分钟；给到 25 分钟是为了容纳站点慢 +
+// 跨 frame CMP 重试 + 代理抖动，超过视为卡死并杀掉（不让它无限挂着占端口）。
+const DEFAULT_TIMEOUT_MS = 25 * 60 * 1000;
+const MAX_TAIL_LINES = 150;
+
+// profileId -> 状态机
+//   { status: 'running'|'done'|'failed'|'skipped'|'cancelled', startedAt, finishedAt,
+//     cdpPort, sites, reason, result, tail, child }
+const runners = new Map();
+// 排队中的预热（全局并发=1 的等待队列）：[{ profileId, profile, opts }]
+const queue = [];
+// profileId -> 已分配 CDP 端口（同一 profile 复用，避免每次启动端口漂移）
+const profilePorts = new Map();
+// 刚分配、浏览器可能还没开始监听的端口（防并发启动把同一端口发给两个 profile）
+const pendingPorts = new Set();
+
+let _runtime = null;
+
+function num(v) {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : 0;
+}
+
+// ---------------------------------------------------------------------------
+// 端口挑选
+// ---------------------------------------------------------------------------
+// 用 connect 探活而不是 listen 探活：本进程不该为了探测去占用端口（既会与
+// 「禁 listen(0)」的守护冲突，也会让人误以为服务开了新端口）。
+// ECONNREFUSED = 没人监听 = 空闲。
+function isPortBusy(port) {
+  return new Promise((resolve) => {
+    let done = false;
+    let sock;
+    const finish = (busy) => {
+      if (done) return;
+      done = true;
+      try { sock.destroy(); } catch (e) {}
+      resolve(busy);
+    };
+    try {
+      sock = net.connect({ host: '127.0.0.1', port });
+    } catch (e) {
+      return resolve(false);
+    }
+    sock.setTimeout(700);
+    sock.once('connect', () => finish(true));
+    sock.once('timeout', () => finish(false));
+    // 除 ECONNREFUSED 之外的错误（EACCES 等）按「未占用」处理——探测能力受限
+    // 不应该让预热永久不可用；真撞端口了 Chrome 会启动失败并如实报错。
+    sock.once('error', () => finish(false));
+  });
+}
+
+async function pickFreePort() {
+  for (let i = 0; i < CDP_PORT_SPAN; i++) {
+    const port = CDP_PORT_BASE + i;
+    if (pendingPorts.has(port)) continue;
+    if (await isPortBusy(port)) continue;
+    pendingPorts.add(port);
+    // 启动窗口过后放开预约标记：此后端口是否可用由「真的有人在监听吗」决定。
+    const t = setTimeout(() => pendingPorts.delete(port), 20000);
+    if (t.unref) t.unref();
+    return port;
+  }
+  return null;
+}
+
+// 给 profile 一个 CDP 端口（幂等）。浏览器已在该端口监听 ⇒ 直接复用，
+// 这样「先启动、再次启动」不会因为端口变化导致会话被重建。
+async function ensureCdpPort(profileId) {
+  const cur = profilePorts.get(profileId);
+  if (cur) {
+    if (pendingPorts.has(cur)) return cur;
+    if (await isPortBusy(cur)) return cur;
+  }
+  const port = await pickFreePort();
+  if (port) {
+    profilePorts.set(profileId, port);
+  }
+  return port;
+}
+
+// 浏览器关闭时释放该 profile 的端口记录（下一次启动重新挑，避免记着一个已废弃的端口）。
+function release(profileId) {
+  const port = profilePorts.get(profileId);
+  profilePorts.delete(profileId);
+  if (port) pendingPorts.delete(port);
+}
+
+function portOf(profileId) {
+  return profilePorts.get(profileId) || null;
+}
+
+// ---------------------------------------------------------------------------
+// Python 运行时探测
+// ---------------------------------------------------------------------------
+// 探一次就缓存：启动路径上不能每次都花 20 秒去 import playwright。
+// 只有「手动重跑预热」时才会 resetProbe() 重探（用户可能刚 pip install 完）。
+function probeRuntime() {
+  if (_runtime) return _runtime;
+  if (!fs.existsSync(MAIN_PY)) {
+    _runtime = { ok: false, python: null, reason: '未找到 tools/cookie_warmup/main.py（工具目录不完整）' };
+    return _runtime;
+  }
+  const cands = [];
+  if (process.env.FPB_PYTHON) cands.push(process.env.FPB_PYTHON);
+  cands.push('python', 'py', 'python3');
+  for (const p of fallbackPythonPaths()) if (cands.indexOf(p) < 0) cands.push(p);
+  const tried = [];
+  for (const exe of cands) {
+    let r;
+    try {
+      r = spawnSync(exe, ['-c', 'import sys, playwright, requests; print("ok", sys.version.split()[0])'], {
+        cwd: TOOL_DIR,
+        encoding: 'utf8',
+        timeout: 25000,
+        windowsHide: true,
+      });
+    } catch (e) {
+      tried.push(exe + ': ' + e.message);
+      continue;
+    }
+    if (r && r.status === 0 && /ok/.test(String(r.stdout || ''))) {
+      _runtime = {
+        ok: true,
+        python: exe,
+        version: String(r.stdout).trim().replace(/^ok\s*/, ''),
+        reason: null,
+      };
+      return _runtime;
+    }
+    const why = r && r.error ? r.error.code || r.error.message : 'exit ' + (r ? r.status : '?');
+    tried.push(exe + ': ' + why);
+  }
+  _runtime = {
+    ok: false,
+    python: null,
+    reason: 'Python 或依赖不可用，跳过自动预热（' + tried.join('; ') + '）',
+  };
+  return _runtime;
+}
+
+function resetProbe() {
+  _runtime = null;
+}
+
+// 兜底候选：本机存在「不在系统 PATH 上」的 Python 时也要能找到。
+// 场景很具体：服务由 explorer 派发启动，继承的是用户登录环境，而不是当前终端里
+// 被额外注入过 PATH 的环境 —— 于是终端里 `which python` 有、服务里 `python` 没有。
+// 这里补两个常见落点（WorkBuddy 自带 runtime / Windows 官方安装目录），
+// 仍然优先用 PATH 上的 python（那是用户自己的选择）。
+function fallbackPythonPaths() {
+  const out = [];
+  const push = (p) => { try { if (p && fs.existsSync(p)) out.push(p); } catch (e) {} };
+  const exe = process.platform === 'win32' ? 'python.exe' : 'bin/python3';
+  try {
+    const base = path.join(os.homedir(), '.workbuddy', 'binaries', 'python', 'versions');
+    if (fs.existsSync(base)) {
+      for (const d of fs.readdirSync(base).sort().reverse()) push(path.join(base, d, exe));
+    }
+  } catch (e) {}
+  if (process.platform === 'win32') {
+    for (const v of ['Python313', 'Python312', 'Python311', 'Python310']) {
+      push(path.join('C:/', v, 'python.exe'));
+      push(path.join(os.homedir(), 'AppData', 'Local', 'Programs', 'Python', v, 'python.exe'));
+    }
+  }
+  return out;
+}
+
+function runtimeInfo() {
+  const rt = probeRuntime();
+  return { ok: rt.ok, python: rt.python, version: rt.version || null, reason: rt.reason || null };
+}
+
+// ---------------------------------------------------------------------------
+// 状态
+// ---------------------------------------------------------------------------
+function publicState(profileId) {
+  const s = runners.get(profileId);
+  if (!s) return { status: 'idle', running: false };
+  const running = s.status === 'running';
+  const durationMs = s.startedAt
+    ? (s.finishedAt || Date.now()) - s.startedAt
+    : null;
+  return {
+    status: s.status,
+    running,
+    startedAt: s.startedAt || null,
+    finishedAt: s.finishedAt || null,
+    durationMs,
+    cdpPort: s.cdpPort || null,
+    requestedSites: s.sites || null,
+    reason: s.reason || null,
+    result: s.result || null,
+    // 尾部日志只给最后 12 行：前端「进行中」展示的是进度感，不是调试面板。
+    tail: (s.tail || []).slice(-12),
+  };
+}
+
+function isRunning(profileId) {
+  const s = runners.get(profileId);
+  return !!(s && s.status === 'running');
+}
+
+function anyRunning() {
+  for (const s of runners.values()) if (s && s.status === 'running') return true;
+  return false;
+}
+
+// 排除自己：start 里已经把自己的状态置为 running，判断「有没有别人在跑」必须跳过自己。
+function anyRunningExcept(profileId) {
+  for (const [k, s] of runners.entries()) {
+    if (k === profileId) continue;
+    if (s && s.status === 'running') return true;
+  }
+  return false;
+}
+
+// ---------------------------------------------------------------------------
+// 结果归一化
+// ---------------------------------------------------------------------------
+// 只挑产品要展示的字段。原始报告（含指纹快照、每个 cookie 名）留在 logs 里，
+// 不进内存态、不回传前端——体积大且没有展示价值。
+function normalizeResult(report) {
+  if (!report || typeof report !== 'object') return null;
+  const sites = Array.isArray(report.sites) ? report.sites : [];
+  const ck = report.cookies || {};
+  const fp = report.fingerprint || {};
+  const env = report.env || {};
+  const summary = env.launchSummary || null;
+  return {
+    okSites: sites.filter((s) => s && s.ok).length,
+    totalSites: sites.length,
+    cookiesBefore: num(ck.before),
+    cookiesAfter: num(ck.after),
+    cookieDelta: num(ck.after) - num(ck.before),
+    domainsBefore: num(ck.domainsBefore),
+    domainsAfter: num(ck.domainsAfter),
+    newDomains: Array.isArray(ck.newDomains) ? ck.newDomains.slice(0, 30) : [],
+    fingerprintOk: !fp.drift || Object.keys(fp.drift).length === 0,
+    fingerprintDrift: fp.drift || null,
+    exit: summary
+      ? {
+          ip: summary.ip || null,
+          ipType: summary.ipType || null,
+          isp: summary.isp || null,
+          country: summary.country || null,
+          countryCode: summary.countryCode || null,
+          city: summary.city || null,
+        }
+      : null,
+    sites: sites.map((s) => ({
+      name: s.name || '?',
+      url: s.url || '',
+      ok: !!s.ok,
+      reason: s.reason || '',
+      seconds: num(s.seconds),
+      consent: !!s.consent,
+      httpStatus: num(s.http_status),
+      cookies: Array.isArray(s.cookies) ? [num(s.cookies[0]), num(s.cookies[1])] : [0, 0],
+      newDomains: Array.isArray(s.new_domains) ? s.new_domains.slice(0, 8) : [],
+      notes: Array.isArray(s.notes) ? s.notes.slice(0, 6) : [],
+    })),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 结果页（浏览器内）
+// ---------------------------------------------------------------------------
+function esc(v) {
+  return String(v == null ? '' : v)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+const IP_TYPE_LABEL = {
+  residential: '住宅宽带',
+  mobile: '移动网络',
+  datacenter: '数据中心/机房',
+  proxy: '代理/VPN',
+  unknown: '未知',
+};
+
+function fmtDuration(ms) {
+  if (!ms || ms < 0) return '—';
+  const s = Math.round(ms / 1000);
+  const m = Math.floor(s / 60);
+  return m > 0 ? m + ' 分 ' + (s % 60) + ' 秒' : s + ' 秒';
+}
+
+function resultHtml(profileId, state) {
+  const r = state.result || null;
+  const ok = state.status === 'done';
+  const title = ok
+    ? (r && r.okSites === r.totalSites ? '✅ Cookie 预热完成' : '✅ Cookie 预热完成（部分站点跳过）')
+    : '⚠️ Cookie 预热未完成';
+  const headline = r
+    ? r.okSites + '/' + r.totalSites + ' 站成功 · 用时 ' + fmtDuration((state.finishedAt || Date.now()) - state.startedAt)
+    : fmtDuration((state.finishedAt || Date.now()) - state.startedAt);
+
+  const exit = r && r.exit;
+  const exitLine = exit
+    ? [
+        exit.ip || '?',
+        IP_TYPE_LABEL[exit.ipType] || exit.ipType || '未知接入',
+        exit.isp,
+        [exit.city, exit.country].filter(Boolean).join(' / '),
+      ].filter(Boolean).join(' · ')
+    : '本次未拿到出口信息';
+
+  const siteRows = r && r.sites && r.sites.length
+    ? r.sites.map((s) => {
+        const delta = s.cookies[1] - s.cookies[0];
+        const status = s.ok
+          ? '<span class="ok">成功</span>'
+          : '<span class="bad">跳过</span>';
+        // 说明列取「对人有意义的一条」：点击了哪个链接 > 同意弹窗处理结果 > 失败原因。
+        // 不把 notes 全量塞进来——里面混着调试语句（如「未发现同意弹窗/点击: <正文片段>」），
+        // 一条就能把表格撑歪，而且用户看不出重点。
+        const clickNote = (s.notes || []).filter((n) => /^点击:/.test(n))[0] || '';
+        let why = s.ok
+          ? (clickNote
+              ? clickNote.replace(/^点击:\s*/, '点开 ')
+              : (s.consent ? '已点同意 Cookie 弹窗' : '无同意弹窗，直接浏览'))
+          : (s.reason || '');
+        const full = why;
+        if (why && why.length > 40) why = why.slice(0, 40) + '…';
+        return '<tr><td class="nm">' + esc(s.name) + '</td><td>' + status + '</td>'
+          + '<td class="num">' + (s.seconds ? s.seconds.toFixed(0) + 's' : '—') + '</td>'
+          + '<td class="num">' + (delta >= 0 ? '+' : '') + delta + '</td>'
+          + '<td class="why" title="' + esc(full) + '">' + esc(why) + '</td></tr>';
+      }).join('')
+    : '';
+
+  const newDomains = r && r.newDomains && r.newDomains.length
+    ? '<div class="row"><span class="k">新增域名</span><span class="v">' + esc(r.newDomains.slice(0, 12).join('、')) + '</span></div>'
+    : '';
+
+  const fpLine = r
+    ? (r.fingerprintOk
+        ? '<div class="row"><span class="k">指纹自检</span><span class="v ok">接管前后一致（UA / 语言 / 时区 / platform 未漂移）</span></div>'
+        : '<div class="row"><span class="k">指纹自检</span><span class="v bad">检测到漂移：' + esc(Object.keys(r.fingerprintDrift || {}).join('、')) + '</span></div>')
+    : '';
+
+  const reasonLine = state.reason
+    ? '<div class="warn">' + esc(state.reason) + '</div>'
+    : '';
+
+  return '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">'
+    + '<title>Cookie 预热结果</title><style>'
+    + 'body{font-family:system-ui,-apple-system,"Segoe UI",sans-serif;background:#0f172a;color:#e2e8f0;'
+    + 'display:flex;align-items:flex-start;justify-content:center;min-height:100vh;margin:0;padding:34px 16px;box-sizing:border-box}'
+    + '.card{background:#1e293b;padding:28px 34px 22px;border-radius:16px;box-shadow:0 10px 40px rgba(0,0,0,.45);max-width:760px;width:100%}'
+    + 'h1{margin:0 0 6px;font-size:22px;color:#38bdf8}'
+    + '.sub{color:#94a3b8;font-size:13px;margin-bottom:20px}'
+    + '.stats{display:flex;gap:12px;margin:0 0 20px}'
+    + '.stat{flex:1;background:#0f172a;border:1px solid #334155;border-radius:12px;padding:12px 14px}'
+    + '.stat b{display:block;font-size:22px;color:#e2e8f0;line-height:1.25}'
+    + '.stat span{font-size:12px;color:#94a3b8}'
+    + '.row{display:flex;justify-content:space-between;gap:16px;padding:7px 0;border-bottom:1px solid #334155;font-size:13px}'
+    + '.k{color:#94a3b8;white-space:nowrap}.v{color:#e2e8f0;font-weight:600;text-align:right;word-break:break-all}'
+    + '.ok{color:#4ade80}.bad{color:#f87171}'
+    + 'table{width:100%;border-collapse:collapse;margin:14px 0 4px;font-size:13px}'
+    + 'th{text-align:left;color:#94a3b8;font-weight:500;font-size:12px;padding:6px 8px;border-bottom:1px solid #475569}'
+    + 'td{padding:7px 8px;border-bottom:1px solid #273549;vertical-align:top}'
+    + 'td.nm{font-weight:600;white-space:nowrap}td.num{text-align:right;white-space:nowrap}'
+    + 'td.why{color:#94a3b8;font-size:12px;max-width:210px}'
+    + '.warn{margin-top:14px;padding:10px 12px;background:#422006;border:1px solid #92400e;border-radius:10px;'
+    + 'color:#fbbf24;font-size:12.5px;line-height:1.6}'
+    + '.tip{margin-top:16px;font-size:12px;color:#64748b;line-height:1.6}'
+    + '</style></head><body><div class="card">'
+    + '<h1>' + title + '</h1><div class="sub">环境 ' + esc(profileId) + ' · ' + esc(headline) + ' · 出口 ' + esc(exitLine) + '</div>'
+    + (r
+        ? '<div class="stats">'
+          + '<div class="stat"><b class="' + (r.cookieDelta > 0 ? 'ok' : '') + '">' + (r.cookieDelta >= 0 ? '+' : '') + r.cookieDelta + '</b><span>Cookie 净增</span></div>'
+          + '<div class="stat"><b class="' + (r.newDomains.length ? 'ok' : '') + '">+' + r.newDomains.length + '</b><span>新增域名</span></div>'
+          + '<div class="stat"><b>' + r.okSites + '/' + r.totalSites + '</b><span>站点成功</span></div>'
+          + '</div>'
+        : '')
+    + (r ? '<div class="row"><span class="k">Cookie 总量</span><span class="v">' + r.cookiesBefore + ' → ' + r.cookiesAfter + '</span></div>' : '')
+    + (r ? '<div class="row"><span class="k">域名总数</span><span class="v">' + r.domainsBefore + ' → ' + r.domainsAfter + '</span></div>' : '')
+    + newDomains
+    + fpLine
+    + (siteRows ? '<table><thead><tr><th>站点</th><th>结果</th><th>用时</th><th>Cookie</th><th>说明</th></tr></thead><tbody>' + siteRows + '</tbody></table>' : '')
+    + reasonLine
+    + '<div class="tip">Cookie 已写入该环境的 profile 目录（浏览器是持久化上下文），关闭窗口不会丢；'
+    + '本页只是本次预热的结果快照，不随之后浏览更新。详细报告在 tools/cookie_warmup/logs/。</div>'
+    + '</div></body></html>';
+}
+
+// 在已启动的浏览器里新开一个 tab 展示结果。
+// 浏览器已关闭（用户手动关 / --close-after）⇒ 返回 false，只保留前端 Toast，
+// **不**为了展示结果而重新拉起浏览器（那会打断用户）。
+async function showResultPage(profileId, state) {
+  let bm;
+  try { bm = require('./browserManager'); } catch (e) { return false; }
+  const s = bm && typeof bm.getSession === 'function' ? bm.getSession(profileId) : null;
+  if (!s || !s.context) return false;
+  try {
+    const page = await s.context.newPage();
+    await page.setContent(resultHtml(profileId, state), { waitUntil: 'domcontentloaded', timeout: 15000 });
+    try { await page.bringToFront(); } catch (e) {}
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 启动 / 取消
+// ---------------------------------------------------------------------------
+function apiBase() {
+  // 服务自身端口：产品在 8787（env PORT 可覆盖）。脚本用同一个本地 API，
+  // 因此不需要额外配置。
+  const port = process.env.PORT || 8787;
+  return 'http://127.0.0.1:' + port;
+}
+
+function readReport(file) {
+  try {
+    const raw = fs.readFileSync(file, 'utf8');
+    return JSON.parse(raw);
+  } catch (e) {
+    return null;
+  } finally {
+    try { fs.unlinkSync(file); } catch (e) {}
+  }
+}
+
+function finish(profileId, state, code, extra) {
+  if (state._finished) return;
+  state._finished = true;
+  if (state._timer) { clearTimeout(state._timer); state._timer = null; }
+  state.finishedAt = Date.now();
+  const report = readReport(state.jsonOut);
+  const result = normalizeResult(report);
+  state.result = result;
+
+  const okSites = result ? result.okSites : 0;
+  if (code === 0 && result && okSites > 0) {
+    state.status = 'done';
+    state.reason = null;
+  } else if (state._cancelled) {
+    state.status = 'cancelled';
+    state.reason = state.reason || '已手动取消';
+  } else {
+    state.status = 'failed';
+    // 失败原因要有信息量：优先用报告里的站点失败原因，其次用 stderr 尾部。
+    const siteReasons = result && result.sites
+      ? result.sites.filter((s) => !s.ok && s.reason).map((s) => s.name + '：' + s.reason).slice(0, 3).join('；')
+      : '';
+    if (!state.reason) {
+      state.reason = siteReasons
+        || (result
+            ? '所有站点均未成功（' + result.totalSites + ' 站）'
+            : '预热进程异常退出（exit ' + code + '）' + (extra && extra.stderr ? '：' + String(extra.stderr).slice(-300) : ''));
+    }
+  }
+  // 结果页只在浏览器还活着时展示；失败也给页（用户要能看到为什么失败）。
+  showResultPage(profileId, state).catch(() => {});
+  // 接上排队的下一个（全局并发=1 的推进点）
+  pump();
+}
+
+async function start(profile, opts = {}) {
+  const id = profile && profile.id;
+  if (!id) throw new Error('warmup.start 需要 profile');
+  const cur = runners.get(id);
+  // 幂等：已在跑就直接返回当前状态（这就是「防递归」的第二道防线）
+  if (cur && cur.status === 'running') return publicState(id);
+
+  if (String(process.env.FPB_WARMUP_AUTO || '') === '0') {
+    runners.set(id, {
+      status: 'skipped',
+      reason: '自动预热已通过 FPB_WARMUP_AUTO=0 关闭',
+      startedAt: Date.now(),
+      finishedAt: Date.now(),
+    });
+    pump(); // 本次没跑起来（被配置停用），队列里后面的必须继续 —— 否则永久卡住
+    return publicState(id);
+  }
+
+  const rt = probeRuntime();
+  if (!rt.ok) {
+    runners.set(id, { status: 'skipped', reason: rt.reason, startedAt: Date.now(), finishedAt: Date.now() });
+    pump(); // 依赖缺失属环境性问题，队列继续推进（否则一个坏环境会挡住后面所有环境）
+    return publicState(id);
+  }
+
+  const sites = Math.max(1, Math.min(8, num(opts.sites) || 3));
+  const cdpPort = num(opts.cdpPort) || portOf(id) || null;
+  const state = {
+    status: 'running',
+    startedAt: Date.now(),
+    finishedAt: null,
+    cdpPort,
+    sites,
+    reason: null,
+    result: null,
+    tail: [],
+    child: null,
+    jsonOut: path.join(os.tmpdir(), 'fpb_warmup_' + id + '_' + Date.now() + '.json'),
+    _finished: false,
+    _cancelled: false,
+    _timer: null,
+  };
+  runners.set(id, state);
+
+  // 全局并发 = 1。每个预热都会真开标签页、真走代理；多个同时跑只会互相抢带宽，
+  // 结果每一站都更容易超时 —— 反而整体更慢、失败更多。已在跑就排队，前一个结束后自动接上。
+  // 必须放在 runners.set 之后判断：并发两次 start 时，先到者已置 running，后到者才看得见。
+  if (anyRunningExcept(id)) {
+    state.status = 'queued';
+    state.reason = '前面还有环境正在预热，完成后会自动开始';
+    queue.push({ profileId: id, profile, opts });
+    console.log('[warmup] profile=' + id + ' 已排队（当前有环境在预热）');
+    return publicState(id);
+  }
+
+  const args = [
+    MAIN_PY,
+    '--adapter', 'identra',
+    '--api-url', apiBase(),
+    '--profile', id,
+    '--sites', String(sites),
+    '--keep-open',              // 硬约束①：绝不关用户的浏览器
+    '--json-out', state.jsonOut,
+  ];
+  if (cdpPort) args.push('--cdp-port', String(cdpPort));
+
+  let child;
+  try {
+    child = spawn(rt.python, args, {
+      cwd: TOOL_DIR,
+      // PYTHONUNBUFFERED：不设的话管道里的 print 会被块缓冲，进度看不到（也不影响结果，
+      // 但「进行中」的 tail 会一片空白，用户会以为卡死）。
+      env: { ...process.env, PYTHONIOENCODING: 'utf-8', PYTHONUNBUFFERED: '1', CW_API_URL: apiBase() },
+      // 显式声明 stdio：Windows 下继承父进程 stdin 在部分沙箱里会 EBUSY(170)。
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+  } catch (e) {
+    state.status = 'failed';
+    state.finishedAt = Date.now();
+    state.reason = '预热进程启动失败：' + e.message;
+    pump(); // 本次没跑起来，也要让排队的继续（否则队列永久卡住）
+    return publicState(id);
+  }
+  state.child = child;
+
+  const push = (buf) => {
+    const text = String(buf);
+    for (const line of text.split(/\r?\n/)) {
+      const t = line.trim();
+      if (!t) continue;
+      state.tail.push(t);
+      if (state.tail.length > MAX_TAIL_LINES) state.tail.shift();
+    }
+  };
+  if (child.stdout) child.stdout.on('data', push);
+  if (child.stderr) child.stderr.on('data', push);
+
+  let stderrBuf = '';
+  if (child.stderr) child.stderr.on('data', (b) => { stderrBuf = (stderrBuf + String(b)).slice(-2000); });
+
+  child.once('error', (e) => {
+    state.reason = '预热进程错误：' + e.message;
+    finish(id, state, -1, { stderr: stderrBuf });
+  });
+  child.once('close', (code) => {
+    finish(id, state, typeof code === 'number' ? code : -1, { stderr: stderrBuf });
+  });
+
+  state._timer = setTimeout(() => {
+    state.reason = '预热超时（超过 ' + Math.round(DEFAULT_TIMEOUT_MS / 60000) + ' 分钟），已终止';
+    cancel(id);
+  }, opts.timeoutMs || DEFAULT_TIMEOUT_MS);
+  if (state._timer.unref) state._timer.unref();
+
+  console.log('[warmup] 已启动预热 profile=' + id + ' sites=' + sites + ' cdp=' + (cdpPort || '无'));
+  return publicState(id);
+}
+
+// 队列泵：一个预热结束后接上排队的下一个。
+// 直接复用 start() 而不是另写一份 spawn —— 排队时状态对象会被 start 重建，路径只有一条，
+// 不会出现「队列里跑的和直接跑的行为不一样」这种最难查的偏差。
+function pump() {
+  if (anyRunning()) return;
+  while (queue.length) {
+    const job = queue.shift();
+    const st = runners.get(job.profileId);
+    // 排队期间被取消（浏览器已关）/ 被重新触发 ⇒ 跳过，绝不为了跑预热去重新拉起浏览器
+    if (!st || st.status !== 'queued') continue;
+    start(job.profile, job.opts).catch((e) => console.warn('[warmup] 队列启动失败:', e && e.message));
+    return;
+  }
+}
+
+function cancel(profileId) {
+  const s = runners.get(profileId);
+  if (!s) return false;
+  // 排队中被取消：直接出队，不能留给 pump —— 否则浏览器都关了，排队结束还会把环境重新拉起来
+  if (s.status === 'queued') {
+    s.status = 'cancelled';
+    s.finishedAt = Date.now();
+    s.reason = '排队中被取消';
+    return true;
+  }
+  if (s.status !== 'running') return false;
+  s._cancelled = true;
+  try {
+    if (s.child) s.child.kill();
+  } catch (e) {}
+  // 给进程 3 秒优雅退出；还不退就强杀（Windows 上 Python 有时不响应 SIGTERM 语义）
+  const t = setTimeout(() => {
+    try { if (s.child && !s.child.killed) s.child.kill('SIGKILL'); } catch (e) {}
+  }, 3000);
+  if (t.unref) t.unref();
+  return true;
+}
+
+// 浏览器被关闭（stop）时：取消进行中的预热，并释放端口记录。
+// 不取消的话，脚本会在一个已经消失的浏览器上继续跑，直到 30 秒超时 × N 站。
+function onBrowserStopped(profileId) {
+  cancel(profileId);
+  release(profileId);
+}
+
+module.exports = {
+  start,
+  cancel,
+  release,
+  isRunning,
+  anyRunning,
+  status: publicState,
+  ensureCdpPort,
+  portOf,
+  probeRuntime,
+  resetProbe,
+  runtimeInfo,
+  onBrowserStopped,
+  normalizeResult,
+  resultHtml,
+};

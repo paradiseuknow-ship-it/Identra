@@ -28,6 +28,34 @@ tools/cookie_warmup/
 └── logs/              运行报告（JSON）与可选截图
 ```
 
+## 自动运行（C221，默认开启）
+
+在控制台点「启动」时，服务端会自动挑一个空闲 CDP 端口、启动环境、然后**在后台**跑这个脚本（默认 3 个站点），你不需要打开终端。
+
+- **进行中**：浏览器里会多出一个正在浏览的标签；控制台提示「已在后台开始养 Cookie，完成后提示」。
+- **完成**：浏览器自动前置一个结果页（站点明细 / Cookie 净增 / 新增域名 / 指纹自检），控制台右上角同时给绿色回执
+  `✅ Cookie 预热完成 · 3/3 站` + `Cookie 188 → 201（+13）｜新增域名 3 个`，8 秒后自动消失，可手动关闭。
+- **失败 / 跳过**：同样有回执（红色 + 具体原因），浏览器里也会打开结果页说明哪一站为什么没成。
+
+开关与查询：
+
+| 目的 | 做法 |
+|---|---|
+| 单个环境默认不预热 | 该 profile 里设 `autoWarmup: false`（`PUT /api/profiles/:id`） |
+| 全局停用 | 环境变量 `FPB_WARMUP_AUTO=0` |
+| 查进度 | `GET /api/browser/:id/warmup` |
+| 手动再跑一轮 | `POST /api/browser/:id/warmup`（body 可带 `{"sites":5}`） |
+| 取消 | `POST /api/browser/:id/warmup/cancel` |
+
+边界（都实测过，别猜）：
+
+- 服务端用的是**系统 Python**（PATH 上的 `python`/`py`，找不到时回落 `~/.workbuddy/binaries/python/versions/*/python.exe` 与 `C:/Python3xx`）。可用 `FPB_PYTHON` 显式指定。
+  依赖缺失时预热状态是 `skipped` 并给出原因，**不影响环境启动**。
+- 「自动预热」只挂在 HTTP 的 `POST /browser/:id/launch` 上。**AI 任务（runtime/engine）直接调 `browserManager.launch`，不会触发它** —— 任务要的是精确操作，不该被后台浏览抢带宽。
+- **全局并发 = 1**：同时预热多个环境会互相抢代理带宽、反而每站都更容易超时，所以后启动的会排队（状态 `queued`），前一个结束自动接上。实测两个环境各 1 站：先到 76s 完成，后到排队 70s 后接上、66s 完成，均 1/1 成功。
+- 预热必须接管产品启动的那个实例，而 CDP 端口是启动参数、无法热加 ⇒ 开着自动预热的环境一定带调试端口（只绑 127.0.0.1）。手动 `POST /warmup` 时若会话没有端口，接口会明确报错让你重启环境，而不是静默失败。
+- 结果页是**快照**，Cookie 本体由 Chromium 异步 flush 到 profile 目录，关窗口不会丢。
+
 ## 安装
 
 ```bash

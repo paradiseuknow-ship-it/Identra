@@ -88,7 +88,15 @@ const idxSrc = fs.readFileSync(path.join(ROOT, 'server', 'index.js'), 'utf8');
 chk('C1 preview-fp 收 proxyInline', /preview-fp[\s\S]{0,600}proxyInline: req\.body\.proxyInline/.test(idxSrc));
 
 // C2 launch 路由对 running 实例 relaunch（C192 机制）+ proxySwitched 回传 —— B2 的后端依赖
-chk('C2 launch 路由回传 proxySwitched', /res\.json\(\{ ok: true, running: true, proxySwitched \}\)/.test(idxSrc));
+// C221 修（假红归属）：原判据要求整行字面全等，C218/C220 给 launch 响应追加
+// envHealth/launchSummary/cdp 后必然为红（`git show 5fcbbc4` 同样红），而 proxySwitched 一直
+// 在回传 ⇒ 字面锚点老化。改为「launch 路由段内的 res.json 必须带 proxySwitched」，字段缺失仍红。
+const launchSeg = idxSrc.slice(
+  idxSrc.indexOf("browserRouter.post('/browser/:id/launch'"),
+  idxSrc.indexOf("browserRouter.get('/browser/:id/cdp'"),
+);
+chk('C2 launch 路由回传 proxySwitched',
+  launchSeg.length > 500 && /res\.json\(\{\s*ok:\s*true,[^}]*proxySwitched/.test(launchSeg));
 
 // C3 updateProfile 支持额外字段合并（regenerateSeed 与代理字段同一 payload）
 chk('C3 api.updateProfile 存在（本批复用，不新增 API）', /updateProfile:/.test(apiSrc));
