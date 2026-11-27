@@ -63,13 +63,21 @@ function writePrefs(obj) {
 
 // 开关的唯一判定点。saved=null 表示「从未设置过」，UI 据此区分「默认开」与「显式开」。
 function getAuto() {
-  const envOff = String(process.env.FPB_WARMUP_AUTO || '') === '0';
+  const envRaw = String(process.env.FPB_WARMUP_AUTO || '').trim();
+  const envOff = envRaw === '0' || /^(false|off|no)$/i.test(envRaw);
+  const envOn = envRaw === '1' || /^(true|on|yes)$/i.test(envRaw);
+  const envOverride = envOff || envOn;
   const prefs = readPrefs();
   const saved = prefs.auto === undefined || prefs.auto === null ? null : prefs.auto === true;
+  // C224：默认 **关**。这个功能会在启动后自动开若干个站点浏览 30~60 秒，
+  // 是「主动替用户做事」，不能因为「没配置过」就默认替他决定 —— 只点了「启动」
+  // 的人会莫名看到浏览器自己乱逛。要嘛在系统设置里显式打开，要嘛在该环境手动点「养 Cookie」。
+  const auto = envOff ? false : (envOn ? true : (saved === null ? false : saved));
   return {
-    auto: envOff ? false : (saved === null ? true : saved),
-    source: envOff ? 'env' : (saved === null ? 'default' : 'settings'),
-    envOverride: envOff,
+    auto,
+    source: envOverride ? 'env' : (saved === null ? 'default' : 'settings'),
+    envOverride,
+    env: envOverride ? envRaw : null,
     saved,
     updatedAt: prefs.updatedAt || null,
     file: PREFS_FILE,
@@ -285,6 +293,8 @@ function publicState(profileId) {
     skipKind: s.skipKind || null,
     // C223：本次是「开关关着但用户手动触发」，结果页据此标注来源。
     autoOffManualOverride: s.autoOffManualOverride === true,
+    // C224：auto_off 的来源（default/settings/env），前端可区分「默认未开启」与「被关掉」。
+    autoOffSource: s.autoOffSource || null,
     startedAt: s.startedAt || null,
     finishedAt: s.finishedAt || null,
     durationMs,
@@ -405,15 +415,18 @@ function resultHtml(profileId, state) {
   // C223：自动开关关闭导致的跳过 —— 也不是失败，标题直说「开关关着」，
   // 免得用户以为是预热坏了、跑去查日志。
   const autoOff = state.skipKind === 'auto_off';
+  const autoOffDefault = autoOff && state.autoOffSource === 'default';
   const title = autoOff
-    ? '⏸ 自动养 Cookie 已关闭 · 本次未执行'
+    ? (autoOffDefault ? '⏸ 自动养 Cookie 未开启 · 本次未执行' : '⏸ 自动养 Cookie 已关闭 · 本次未执行')
     : (matureSkip
         ? '✅ 环境已成熟 · 无需重复预热'
         : (ok
             ? (r && r.okSites === r.totalSites ? '✅ Cookie 预热完成' : '✅ Cookie 预热完成（部分站点跳过）')
             : '⚠️ Cookie 预热未完成'));
   const headline = autoOff
-    ? '启动环境时不再自动执行 · 需要时可在该环境手动点「养 Cookie」'
+    ? (autoOffDefault
+        ? '该功能默认关闭 · 需要时可在「系统设置 → Cookie 养成」开启，或在此环境手动点「养 Cookie」'
+        : '启动环境时不再自动执行 · 需要时可在该环境手动点「养 Cookie」')
     : ((matureSkip && r)
         ? '已有 Cookie ' + r.cookiesBefore + ' 条 / 域名 ' + r.domainsBefore + ' 个 · 用时 '
           + fmtDuration((state.finishedAt || Date.now()) - state.startedAt)
@@ -616,9 +629,12 @@ function finish(profileId, state, code, extra) {
 function autoOffReason(profileAutoWarmup) {
   const autoState = getAuto();
   if (!autoState.auto) {
-    return autoState.source === 'env'
-      ? '自动养 Cookie 已通过环境变量 FPB_WARMUP_AUTO=0 关闭'
-      : '自动养 Cookie 已在「系统设置」中关闭（启动环境时不再自动执行；需要时可在该环境上手动点「养 Cookie」）';
+    if (autoState.source === 'env') return '自动养 Cookie 已通过环境变量 FPB_WARMUP_AUTO=0 关闭';
+    // C224：默认关 —— 不要写成「已在系统设置中关闭」，那会让没操作过的人以为自己关过。
+    if (autoState.source === 'default') {
+      return '自动养 Cookie 未开启（默认关闭）。需要时可在「系统设置 → Cookie 养成」打开，或在该环境手动点「养 Cookie」';
+    }
+    return '自动养 Cookie 已在「系统设置」中关闭（启动环境时不再自动执行；需要时可在该环境上手动点「养 Cookie」）';
   }
   if (profileAutoWarmup === false) {
     return '该环境的「启动后自动养 Cookie」已关闭（可在环境「编辑 → 启动时行为」中打开；需要时也可手动点「养 Cookie」）';
@@ -633,6 +649,9 @@ function setAutoOff(profileId, reason) {
   runners.set(profileId, {
     status: 'skipped',
     skipKind: 'auto_off',
+    // C224：记录「为什么是关的」——「默认未开启」和「用户主动关闭」在结果页上是两句不同的话，
+    // 混成一句会让默认态被误读成「我是不是不小心关过」。
+    autoOffSource: getAuto().source,
     reason: reason || autoOffReason(null),
     startedAt: Date.now(),
     finishedAt: Date.now(),

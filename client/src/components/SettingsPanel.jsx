@@ -200,18 +200,18 @@ export default function SettingsPanel({ notify, requestConfirm, proxies = [], on
           <div className="min-w-0">
             <div className="text-sm font-medium text-slate-200">Cookie 养成（启动环境后自动执行）</div>
             <div className="text-xs text-slate-500 mt-1 leading-relaxed">
-              开启后每次启动环境都会接管该浏览器，拟人化浏览 3~4 个本土高权重站点，把真实 Cookie 沉淀进该环境的 profile；
+              <span className="text-slate-400">默认关闭。</span>开启后每次启动环境都会接管该浏览器，拟人化浏览 3~4 个本土高权重站点，把真实 Cookie 沉淀进该环境的 profile；
               环境已成熟（Cookie ≥ 100 且域名 ≥ 30）时会自动跳过，不重复访问。
-              关闭后启动不再执行，也不会为该环境开启 CDP 调试端口。
+              关闭时点「启动」只启动浏览器，不养 Cookie，也不会为该环境开启 CDP 调试端口。
             </div>
             <div className="text-xs mt-1.5">
               {!warmupAuto
                 ? <span className="text-slate-500">读取中…</span>
                 : warmupAuto.envOverride
-                  ? <span className="text-amber-400">当前：已被环境变量 FPB_WARMUP_AUTO=0 强制关闭（界面不可覆盖）</span>
+                  ? <span className="text-amber-400">当前：已被环境变量 FPB_WARMUP_AUTO 强制{ warmupAuto.auto ? '开启' : '关闭'}（界面不可覆盖）</span>
                   : (warmupAuto.auto
                       ? <span className="text-emerald-400">当前：开启{warmupAuto.source === 'default' ? '（默认）' : ''} · 启动环境后自动养</span>
-                      : <span className="text-slate-400">当前：关闭 · 启动环境不养 Cookie；需要时可在环境上手动点「养 Cookie」</span>)}
+                      : <span className="text-slate-400">当前：未开启{warmupAuto.source === 'default' ? '（默认）' : ''} · 启动环境不养 Cookie；需要时可在环境上手动点「养 Cookie」</span>)}
             </div>
           </div>
           <button

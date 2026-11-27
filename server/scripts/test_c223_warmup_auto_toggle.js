@@ -79,9 +79,15 @@ const P = (id) => ({ id, name: id });
 
   // ---------------- A 判定层 ----------------
   console.log('\n--- A 开关判定（真实落盘）---');
-  eq('A1 未设置过 ⇒ 默认开', warmup.getAuto().auto, true);
+  // C224：默认 **关** —— 这个功能会主动开站点浏览，必须用户显式开启。
+  // 默认开的后果是「只点了启动的人也看到浏览器自己乱逛」，用户视角＝功能坏了。
+  eq('A1 未设置过 ⇒ 默认关（opt-in）', warmup.getAuto().auto, false);
   eq('A1b source=default（UI 据此显示「默认」）', warmup.getAuto().source, 'default');
-  eq('A1c saved=null（区分「从没设置过」与「显式开」）', warmup.getAuto().saved, null);
+  eq('A1c saved=null（区分「从没设置过」与「显式关」）', warmup.getAuto().saved, null);
+  eq('A1d 默认值必须能区分「未开启」与「已关闭」的文案', warmup.getAuto().source !== 'settings', true);
+  ok('A1e 默认态文案不说「已在系统设置中关闭」（用户没操作过，不能让他以为自己关过）',
+    /未开启/.test(warmup.autoOffReason(null)) && !/已在「系统设置」中关闭/.test(warmup.autoOffReason(null)),
+    warmup.autoOffReason(null));
   ok('A2 落盘文件跟 dataRoot 走（回归不污染产品数据根）',
     path.resolve(warmup.PREFS_FILE).indexOf(path.resolve(TMP_ROOT)) === 0, warmup.PREFS_FILE);
 
@@ -118,18 +124,28 @@ const P = (id) => ({ id, name: id });
   eq('A11d saved 仍是 true（env 不覆盖已保存值）', env.saved, true);
   eq('A12 env 逃生阀不写盘', JSON.parse(fs.readFileSync(warmup.PREFS_FILE, 'utf8')).auto, true);
   process.env.FPB_WARMUP_AUTO = '1';
-  eq('A13 只有 "0" 才关，其他值不生效', warmup.getAuto().auto, true);
+  eq('A13 "1" ⇒ 强制开（运维批量启用，压过设置）', warmup.getAuto().auto, true);
+  eq('A13b 强制开时 source=env（UI 显示「被环境变量强制」）', warmup.getAuto().source, 'env');
+  warmup.setAuto(false);
+  process.env.FPB_WARMUP_AUTO = 'on';
+  eq('A13c "on" 同样强制开（口径接受 1/true/on/yes）', warmup.getAuto().auto, true);
   process.env.FPB_WARMUP_AUTO = 'false';
-  eq('A14 "false" 不算关（逃生阀口径是精确 0）', warmup.getAuto().auto, true);
+  eq('A14 "false" 也算关（不是只有精确 0）', warmup.getAuto().auto, false);
+  process.env.FPB_WARMUP_AUTO = '0';
+  eq('A14b "0" 仍关', warmup.getAuto().auto, false);
+  process.env.FPB_WARMUP_AUTO = '随便一个别的值';
+  eq('A14c 无法识别的值不生效（回落设置，当前 saved=false ⇒ 关）', warmup.getAuto().auto, false);
   delete process.env.FPB_WARMUP_AUTO;
+  warmup.setAuto(true); // 恢复成「开」，供后续 B/C 组按「开关开」的前提做对照
 
   fs.writeFileSync(warmup.PREFS_FILE, '{ this is not json', 'utf8');
   const broken = warmup.getAuto();
   eq('A15 文件读坏 ⇒ fail-soft 按未设置处理', broken.source, 'default');
-  eq('A15b 读坏时按默认开', broken.auto, true);
+  eq('A15b 读坏时按默认关（fail-soft 不得把功能偷偷打开）', broken.auto, false);
   fs.unlinkSync(warmup.PREFS_FILE);
 
-  // 「本次不自动养」的文案必须区分三种成因 —— 排障方向完全不同，混成一句会误导
+  // 「本次不自动养」的文案必须区分四种成因 —— 排障方向完全不同，混成一句会误导
+  warmup.setAuto(true); // 先让总开关是「开」，才能验「单环境关」这条分支
   ok('A16 单环境关 ⇒ 文案指向该环境自己的开关',
     /该环境的/.test(warmup.autoOffReason(false)) && !/系统设置/.test(warmup.autoOffReason(false)),
     warmup.autoOffReason(false));
@@ -311,8 +327,10 @@ const P = (id) => ({ id, name: id });
     /role="switch"/.test(setSrc) && /aria-checked=\{!!\(warmupAuto && warmupAuto\.auto\)\}/.test(setSrc), 'missing');
   ok('C17 env 逃生阀时开关禁用（UI 不可覆盖）',
     /disabled=\{[^}]*warmupAuto\.envOverride[^}]*\}/.test(setSrc), 'missing');
-  ok('C18 设置面板展示三种状态（默认开/开/关）',
-    /source === 'default'/.test(setSrc) && /当前：关闭/.test(setSrc), 'missing');
+  ok('C18 设置面板展示三种状态（默认未开启/开启/关闭）',
+    /source === 'default'/.test(setSrc) && /当前：未开启/.test(setSrc) && /当前：开启/.test(setSrc), 'missing');
+  ok('C18b 面板明写「默认关闭」（默认态必须能自解释，否则用户以为是自己关的）',
+    /默认关闭/.test(setSrc), 'missing');
   ok('C19 设置面板读写走 api', /getWarmupSettings\(\)/.test(setSrc) && /updateWarmupSettings\(/.test(setSrc), 'missing');
 
   const edSrc = fs.readFileSync(path.join(cliRoot, 'components', 'ProfileEditor.jsx'), 'utf8');
@@ -334,6 +352,7 @@ const P = (id) => ({ id, name: id });
 
   // ---------------- D 输出层 ----------------
   console.log('\n--- D 结果页与 Toast 口径 ---');
+  const warmupSrc = fs.readFileSync(path.join(__dirname, '..', 'warmup.js'), 'utf8');
   const stOff = { status: 'skipped', skipKind: 'auto_off', reason: '自动养 Cookie 已在「系统设置」中关闭', startedAt: Date.now() - 10, finishedAt: Date.now(), result: null };
   const htmlOff = warmup.resultHtml('p_c223_ui', stOff);
   ok('D1 auto_off 标题说「已关闭 · 本次未执行」', /自动养 Cookie 已关闭 · 本次未执行/.test(htmlOff), 'missing title');
@@ -342,6 +361,20 @@ const P = (id) => ({ id, name: id });
   ok('D4 auto_off 给出下一步（系统设置 → Cookie 养成）',
     /系统设置 → Cookie 养成/.test(htmlOff), 'missing tip');
   ok('D5 auto_off 明确没访问站点', /没有访问任何站点/.test(htmlOff), 'missing');
+
+  // C224：auto_off 有两种成因，结果页必须分别说 —— 「默认没开」不能让用户以为是自己关的
+  const stOffDefault = { status: 'skipped', skipKind: 'auto_off', autoOffSource: 'default', reason: warmup.autoOffReason(null), startedAt: Date.now() - 10, finishedAt: Date.now(), result: null };
+  const htmlOffDefault = warmup.resultHtml('p_c224_ui', stOffDefault);
+  ok('D5b 默认未开启 ⇒ 标题说「未开启」而不是「已关闭」',
+    /自动养 Cookie 未开启 · 本次未执行/.test(htmlOffDefault) && !/已关闭 · 本次未执行/.test(htmlOffDefault),
+    'default wording missing');
+  ok('D5c 默认未开启 ⇒ 引领句明写「该功能默认关闭」',
+    /该功能默认关闭/.test(htmlOffDefault), 'missing headline');
+  ok('D5d 已主动关闭（source=settings）⇒ 仍是「已关闭」口径', /已关闭 · 本次未执行/.test(htmlOff), 'regressed');
+  ok('D5e autoOffSource 落进 publicState（前端可分辨）',
+    /autoOffSource: s\.autoOffSource \|\| null/.test(warmupSrc), 'missing in publicState');
+  ok('D5f setAutoOff 记录成因（否则结果页拿不到 default/settings/env）',
+    /autoOffSource: getAuto\(\)\.source/.test(warmupSrc), 'missing in setAutoOff');
 
   const fakeResult = {
     okSites: 3, totalSites: 3, cookiesBefore: 100, cookiesAfter: 130, cookieDelta: 30,

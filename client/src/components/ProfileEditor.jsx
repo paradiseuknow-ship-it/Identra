@@ -611,8 +611,8 @@ function AccountTab({ form, setField, setBehavior, vault, setVault, vaultSummary
               onChange={(v) => setField('autoWarmup', v)}
             />
             <div className="text-xs text-slate-500 mt-1">
-              与「系统设置 → Cookie 养成」是单环境开关与总开关的关系：任一关闭都不自动执行。
-              环境已成熟（Cookie ≥ 100 且域名 ≥ 30）时会自动跳过；需要时仍可在环境上手动点「养 Cookie」。
+              这里只是<span className="text-slate-400">单环境</span>的许可，总开关在「系统设置 → Cookie 养成」且<span className="text-slate-400">默认关闭</span> —— 总开关没开时这里开着也不会自动执行。
+              环境已成熟（Cookie ≥ 100 且域名 ≥ 30）时会自动跳过；只跑一轮不必开任何开关，在该环境上手动点「养 Cookie」即可。
             </div>
           </div>
           <div>
