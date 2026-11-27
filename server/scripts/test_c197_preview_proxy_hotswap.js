@@ -73,10 +73,16 @@ chk('B3b regenerate 调 applyProxyHotswap', /await applyProxyHotswap\(updated\);
 chk('B4 hotswap 失败降级提示', /applyProxyHotswap[\s\S]{0,800}自动重启失败/.test(peSrc));
 
 // B5 列表 running 态补「重启」按钮（咬 4：去掉即红）
-chk('B5 App running 组含重启按钮(onLaunch)', appSrc.includes("onClick={() => onLaunch(p.id)}") && appSrc.includes('>重启</button>') &&
-  // 重启按钮必须在 running 分支内（p.running ? 分支先于 else 的启动按钮）
-  appSrc.indexOf('实时画面') < appSrc.indexOf('>重启</button>') && appSrc.indexOf('>重启</button>') < appSrc.indexOf('>停止</button>'),
-  '重启按钮须位于 running 按钮组');
+// C227 起该按钮文案是动态的（启动中显示「重启中… Ns」），故判据不再钉死 `>重启</button>` 字面量，
+// 改为钉「running 分支里存在一个 onLaunch 入口，位置在 onView 之后、onStop 之前，且文案含『重启』」。
+// 仍能咬：把重启按钮删掉 ⇒ onView 与 onStop 之间不再有 onLaunch ⇒ 红。
+const iView = appSrc.indexOf('>实时画面</button>');
+const iRestart = iView >= 0 ? appSrc.indexOf('onLaunch(p.id)', iView) : -1;
+const iStop = iRestart >= 0 ? appSrc.indexOf('onStop(p.id)', iRestart) : -1;
+const restartSeg = (iRestart >= 0 && iStop > iRestart) ? appSrc.slice(iRestart, iStop) : '';
+chk('B5 App running 组含重启按钮(onLaunch)',
+  iView >= 0 && iRestart > iView && iStop > iRestart && restartSeg.includes('重启'),
+  '重启按钮须位于 running 按钮组（实时画面 → 重启 → 停止）');
 
 // B6 旧提示文案退役：不应再出现「点一次『启动』」的把动作甩回用户的提示
 chk('B6 旧"点一次启动"提示已退役', !peSrc.includes('点一次「启动」'));
