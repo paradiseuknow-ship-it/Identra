@@ -241,7 +241,25 @@ export default function App() {
     Object.keys(warmupPolls.current).forEach((k) => stopWarmupPoll(k));
   }, []);
 
+  // C227：启动/重启是**长动作**（真机实测 41s：先经代理解析出口 IP，再拉起内核），
+  // 而此前点击后界面零变化 —— 用户只能看到「点了没反应」，然后怀疑是坏了（2026-11-27 用户实测反馈）。
+  // 记住每个 id 的启动开始时间，卡片据此显示「启动中… Ns」；失败原因单独留一份在卡片上，
+  // 因为 Toast 一闪而过，而「为什么没起来」正是用户此刻最需要的信息。
+  const [launchingAt, setLaunchingAt] = useState({}); // id -> 开始时间戳(ms)
+  const [launchErr, setLaunchErr] = useState({});     // id -> 失败原因
+  const [launchTick, setLaunchTick] = useState(Date.now()); // 每秒推进，用于渲染「已等 Ns」
+  const anyLaunching = Object.values(launchingAt).some(Boolean);
+  useEffect(() => {
+    if (!anyLaunching) return undefined;
+    const t = setInterval(() => setLaunchTick(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, [anyLaunching]);
+
   const launch = async (id) => {
+    setLaunchingAt((m) => ({ ...m, [id]: Date.now() }));
+    setLaunchErr((m) => ({ ...m, [id]: null }));
+    setLaunchTick(Date.now());
+    notify('正在启动：解析代理出口 → 拉起浏览器，通常十几秒（代理慢时更久），请稍候');
     try {
       const r = await api.launch(id);
       // C217：启动瞬间回传的体检结论 —— 机房 IP / 代理池出口是支付被拒（ERT17 / UCF18）的
@@ -268,7 +286,13 @@ export default function App() {
       }
       await loadProfiles();
     }
-    catch (e) { notify(e.message, false); }
+    catch (e) {
+      const msg = (e && e.message) || String(e);
+      setLaunchErr((m) => ({ ...m, [id]: msg })); // 失败原因留在卡片上，不随 Toast 消失
+      notify(msg, false);
+    } finally {
+      setLaunchingAt((m) => ({ ...m, [id]: null }));
+    }
   };
   const stop = async (id) => {
     try { await api.stop(id); notify('已停止'); await loadProfiles(); }
@@ -541,6 +565,8 @@ export default function App() {
                   onExportCookies={exportCookies} onRemoveAll={openPurgeAll} onPurgeOrphans={scanOrphans}
                   onWarmup={warmupNow}
                   notify={notify} onBatch={() => setBatch({ count: 5, namePrefix: '批量配置' })}
+                  launchingAt={launchingAt} launchErr={launchErr} launchTick={launchTick}
+                  onDismissLaunchErr={(id) => setLaunchErr((m) => ({ ...m, [id]: null }))}
                 />
               )}
               {tab === 'templates' && <TemplatesPanel notify={notify} requestConfirm={requestConfirm} />}
@@ -747,7 +773,8 @@ export default function App() {
 // C74：具名导出 ProfilesTab —— 守护测试（test_c74）SSR 探针需零浏览器渲染运行中配置态；
 // 对 Vite 构建零影响（default 导出 App 不变）。
 // UI 重构：Browser Profiles 成为清晰核心资源 —— 分组卡 + 运行态前置 + 指纹细节收敛到一行摘要。
-export function ProfilesTab({ profiles, proxies, runtime, onAdd, onEdit, onLaunch, onStop, onDuplicate, onRemove, onView, onRotate, onExport, onImport, onExportCookies, onBatch, onRemoveAll, onPurgeOrphans, onWarmup, notify }) {
+export function ProfilesTab({ profiles, proxies, runtime, onAdd, onEdit, onLaunch, onStop, onDuplicate, onRemove, onView, onRotate, onExport, onImport, onExportCookies, onBatch, onRemoveAll, onPurgeOrphans, onWarmup, notify,
+  launchingAt, launchErr, launchTick, onDismissLaunchErr }) {
   const [integrity, setIntegrity] = useState(null); // { id, report } | null
   const [checkingId, setCheckingId] = useState(null);
 
@@ -824,6 +851,8 @@ export function ProfilesTab({ profiles, proxies, runtime, onAdd, onEdit, onLaunc
                 onView={onView} onStop={onStop} onExportCookies={onExportCookies} onLaunch={onLaunch}
                 onEdit={onEdit} onDuplicate={onDuplicate} onRotate={onRotate} onRemove={onRemove}
                 onWarmup={onWarmup}
+                launchingAt={launchingAt && launchingAt[p.id]} launchErr={launchErr && launchErr[p.id]}
+                launchTick={launchTick} onDismissLaunchErr={onDismissLaunchErr}
                 runIntegrity={runIntegrity} checkingId={checkingId} />)}
             </div>
           </div>
@@ -858,19 +887,44 @@ export function ProfilesTab({ profiles, proxies, runtime, onAdd, onEdit, onLaunc
   );
 }
 
-function ProfileCard({ p, rt, fmtUptime, onView, onStop, onExportCookies, onLaunch, onEdit, onDuplicate, onRotate, onRemove, onWarmup, runIntegrity, checkingId }) {
+function ProfileCard({ p, rt, fmtUptime, onView, onStop, onExportCookies, onLaunch, onEdit, onDuplicate, onRotate, onRemove, onWarmup, runIntegrity, checkingId,
+  launchingAt, launchErr, launchTick, onDismissLaunchErr }) {
+  // C227：启动中的秒数与阶段提示 —— 真机上这段可能持续 40s+，不给进度用户就当它死了
+  const launching = !!launchingAt;
+  const waitedSec = launching ? Math.max(0, Math.floor(((launchTick || Date.now()) - launchingAt) / 1000)) : 0;
+  const launchPhase = waitedSec < 3
+    ? '正在建立代理连接并解析出口 IP'
+    : (waitedSec < 15 ? '正在拉起浏览器内核' : '代理出口解析较慢，仍在进行（未超时）');
   return (
-    <div className={`card card-hover p-4 ${p.running ? 'border-emerald-900/40' : ''}`}>
+    <div className={`card card-hover p-4 ${p.running ? 'border-emerald-900/40' : ''} ${launching ? 'border-sky-900/50' : ''}`}>
       <div className="flex items-start justify-between">
         <div className="min-w-0">
           <div className="font-medium text-slate-100 truncate">{p.name}</div>
           <div className="text-xs text-slate-500 mt-0.5">{p.fingerprint ? `${p.fingerprint.os} · ${p.fingerprint.timezone}` : p.id}</div>
         </div>
-        <span className={`pill shrink-0 ${p.running ? 'bg-emerald-500/10 text-emerald-400' : 'text-slate-400'}`}>
-          <span className={`w-1.5 h-1.5 rounded-full ${p.running ? 'bg-emerald-400' : 'bg-slate-600'}`} />
-          {p.running ? '运行中' : '已停止'}
+        <span className={`pill shrink-0 ${launching ? 'bg-sky-500/10 text-sky-300' : (p.running ? 'bg-emerald-500/10 text-emerald-400' : 'text-slate-400')}`}>
+          <span className={`w-1.5 h-1.5 rounded-full ${launching ? 'bg-sky-400 animate-pulse' : (p.running ? 'bg-emerald-400' : 'bg-slate-600')}`} />
+          {launching ? '启动中…' : (p.running ? '运行中' : '已停止')}
         </span>
       </div>
+      {/* C227：启动中的进度回执（替代「点了没反应」的沉默） */}
+      {launching && (
+        <div className="mt-3 rounded-lg bg-sky-500/[0.07] border border-sky-900/40 px-3 py-2 text-xs">
+          <div className="text-sky-300/90 flex items-center gap-1.5">
+            <span className="w-1.5 h-1.5 rounded-full bg-sky-400 animate-pulse" />
+            正在启动 · 已等 {waitedSec}s
+          </div>
+          <div className="text-slate-400 mt-0.5">{launchPhase}</div>
+        </div>
+      )}
+      {/* C227：失败原因常驻在卡片上（Toast 一闪而过，而「为什么没起来」是当下最需要的信息） */}
+      {!launching && launchErr && (
+        <div className="mt-3 rounded-lg bg-rose-500/[0.07] border border-rose-900/40 px-3 py-2 text-xs">
+          <div className="text-rose-300">启动失败</div>
+          <div className="text-slate-300 mt-0.5 leading-relaxed break-words">{launchErr}</div>
+          <button onClick={() => onDismissLaunchErr && onDismissLaunchErr(p.id)} className="text-[11px] text-slate-500 hover:text-slate-300 mt-1">知道了</button>
+        </div>
+      )}
       {p.running && rt && (
         <div className="mt-3 rounded-lg bg-emerald-500/[0.07] border border-emerald-900/40 px-3 py-2 text-xs space-y-0.5">
           <div className="text-emerald-300/90">运行 {fmtUptime(rt.uptimeMs)}
@@ -903,13 +957,13 @@ function ProfileCard({ p, rt, fmtUptime, onView, onStop, onExportCookies, onLaun
         {p.running ? (
           <>
             <button onClick={() => onView(p.id)} className="btn btn-accent px-2.5 py-1 text-xs">实时画面</button>
-            <button onClick={() => onLaunch(p.id)} className="btn btn-outline px-2.5 py-1 text-xs" title="重启浏览器实例：代理配置已变更时自动重建会话应用新代理（C197）">重启</button>
-            <button onClick={() => onStop(p.id)} className="btn btn-outline px-2.5 py-1 text-xs hover:text-rose-300">停止</button>
+            <button onClick={() => onLaunch(p.id)} disabled={launching} className="btn btn-outline px-2.5 py-1 text-xs disabled:opacity-50" title="重启浏览器实例：代理配置已变更时自动重建会话应用新代理（C197）">{launching ? '重启中… ' + waitedSec + 's' : '重启'}</button>
+            <button onClick={() => onStop(p.id)} disabled={launching} className="btn btn-outline px-2.5 py-1 text-xs hover:text-rose-300 disabled:opacity-50">停止</button>
             <button onClick={() => onExportCookies(p.id)} className="btn btn-outline px-2.5 py-1 text-xs" title="导出运行中浏览器的全部 Cookie（JSON）">Cookie</button>
             <button onClick={() => onWarmup(p.id)} className="btn btn-outline px-2.5 py-1 text-xs" title="立即养一轮 Cookie：手动执行不受自动开关影响，且强制跳过「已成熟」判定">养 Cookie</button>
           </>
         ) : (
-          <button onClick={() => onLaunch(p.id)} className="btn btn-primary px-2.5 py-1 text-xs">启动</button>
+          <button onClick={() => onLaunch(p.id)} disabled={launching} className="btn btn-primary px-2.5 py-1 text-xs disabled:opacity-50">{launching ? '启动中… ' + waitedSec + 's' : '启动'}</button>
         )}
         <button onClick={() => onEdit(p)} className="btn btn-ghost px-2.5 py-1 text-xs">编辑</button>
         <button onClick={() => onDuplicate(p.id)} className="btn btn-ghost px-2.5 py-1 text-xs">复制</button>
