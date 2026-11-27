@@ -128,7 +128,8 @@ const REAL_STDERR = [
     exec: { ok: false, code: 75009, stderr: REAL_STDERR },
     tasks: { GoogleUpdateTaskMachineUA: { ok: true, task: 'GoogleUpdateTaskMachineUA' } },
   });
-  r = await engineInfo.triggerUpdate();
+  // C226：代劳通道改为 opt-in —— 这里必须显式 viaTask:true，默认不再自动执行
+  r = await engineInfo.triggerUpdate({ viaTask: true });
   eq('E1 代劳成功 ⇒ ok=true', r.ok, true);
   eq('E2 pending=true（后台任务在跑，不是已更新完）', r.pending, true);
   eq('E3 needsRecheck=true（提示稍后重新检测）', r.needsRecheck, true);
@@ -145,14 +146,14 @@ const REAL_STDERR = [
       GoogleUpdateTaskMachineCore: { ok: true, task: 'GoogleUpdateTaskMachineCore' },
     },
   });
-  r = await engineInfo.triggerUpdate();
+  r = await engineInfo.triggerUpdate({ viaTask: true });
   eq('F1 Core 兜底成功', r.via, 'schtasks:GoogleUpdateTaskMachineCore');
   eq('F2 pending=true', r.pending, true);
   eq('F3 两条任务都试过', calls.task.length, 2);
 
   console.log('\n=== G 75009 + 代劳通道也不可用（必须如实失败，不得谎报）===');
   scene({ exec: { ok: false, code: 75009, stderr: REAL_STDERR } });
-  r = await engineInfo.triggerUpdate();
+  r = await engineInfo.triggerUpdate({ viaTask: true });
   eq('G1 ok=false（绝不因为「试过」就算成功）', r.ok, false);
   eq('G2 reason=non_admin', r.reason, 'non_admin');
   eq('G3 code 原样带回 75009', r.code, 75009);
@@ -196,7 +197,7 @@ const REAL_STDERR = [
     exec: { ok: false, code: 75001, stderr: '' },
     tasks: { GoogleUpdateTaskMachineUA: { ok: true, task: 'GoogleUpdateTaskMachineUA' } },
   });
-  r = await engineInfo.triggerUpdate();
+  r = await engineInfo.triggerUpdate({ viaTask: true });
   eq('J1 locked 时仍尝试代劳', calls.task.length, 1);
   eq('J2 代劳成功 ⇒ ok=true + pending', r.ok && r.pending, true);
 
@@ -218,7 +219,7 @@ const REAL_STDERR = [
     exec: { ok: false, code: 75009, stderr: REAL_STDERR },
     tasks: { GoogleUpdateTaskMachineUA: { ok: true, task: 'GoogleUpdateTaskMachineUA' } },
   });
-  await engineInfo.triggerUpdate();
+  await engineInfo.triggerUpdate({ viaTask: true });
   st = readStateFile();
   eq('L5 代劳成功时落盘 pending=true', st.update.pending, true);
   eq('L6 落盘 via 标明任务', st.update.via, 'schtasks:GoogleUpdateTaskMachineUA');

@@ -167,10 +167,18 @@ Chrome 装在 `Program Files` 属**全机安装（system-level）**，更新需�
 **与网络无关**。产品对此的处置顺序：
 
 1. `GoogleUpdate.exe /ua /installsource scheduler` —— 直接更新；
-2. 被拒时改用系统注册的全机更新任务 `GoogleUpdateTaskMachineUA`（以 SYSTEM 身份运行，无需 UAC 弹窗），
-   成功则状态为「已交给系统更新任务，后台执行中」（`pending`，**不代表已更新完**）；
-3. 两条都不通时，界面上直接给可操作路径：打开 `chrome://settings/help` 让它自己检查更新，
-   或复制界面提供的 `-Verb RunAs` 提权命令执行；以管理员身份运行本服务后再点一次同样可行。
+2. 被拒时**不会自己动手**：界面给出可操作路径（打开 `chrome://settings/help` 让它自己检查更新，
+   或复制界面提供的 `-Verb RunAs` 提权命令执行；以管理员身份运行本服务后再点一次同样可行），
+   并额外给一个「改用系统更新任务重试」按钮 ——
+   点了才用系统注册的全机更新任务 `GoogleUpdateTaskMachineUA`（SYSTEM 身份，无需 UAC 弹窗）代劳，
+   成功则状态为「已交给系统更新任务，后台执行中」（`pending`，**不代表已更新完**）。
+
+> **为什么第二步不自动执行（C226）**：C225 曾让它自动执行，结果在受管/受限环境里，
+> 创建 `schtasks.exe` 进程会被安全策略拦下，而拦截发生在进程创建层 ——
+> 会把**整个服务进程树**一起带走：用户点一次「触发更新」，后端直接消失，页面上什么提示都没有。
+> 现在默认只回报「还能走这条路」（`canRetryViaTask`），要不要试由用户决定；
+> 本机没有 `schtasks.exe` 时连按钮都不出现。设 `FPB_ENGINE_UPDATE_TASK=1` 可改回自动（自担风险）。
+
 
 > 用户级安装的 Chrome（`%LOCALAPPDATA%\Google\Chrome`）不需要管理员权限，可直接更新。
 > 更新完成后需**重启服务并新开环境**才会用上新内核（已运行的环境仍持有旧进程）。
@@ -190,6 +198,7 @@ Chrome 装在 `Program Files` 属**全机安装（system-level）**，更新需�
 | `FPB_ENGINE_CHECK_INTERVAL_MS` | 可选 | 内核版本定期检测间隔（默认 24 小时） |
 | `FPB_ENGINE_STATE_TTL_MS` | 可选 | 状态缓存有效期（默认 12 小时；期内打开设置页不打网络） |
 | `FPB_DISABLE_ENGINE_CHECK` | 可选 | 设为 `1` 关闭内核定期检测（离线环境用，不影响手动「检查更新」） |
+| `FPB_ENGINE_UPDATE_TASK` | 可选 | 设为 `1` 恢复「被拒即自动调用系统更新计划任务」（默认关，见上节 C226 说明） |
 | `FPB_SCENARIO_DIR` / `FPB_POOL_FILE` | 可选 | 基准任务池覆盖（v2 池） |
 
 完整变量清单见 `.env.example`。

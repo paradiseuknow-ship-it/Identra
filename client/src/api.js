@@ -165,7 +165,8 @@ export const api = {
   // C194：内核版本检测 / 定期检查 / 触发官方更新器
   getEngineStatus: (force) => req('GET', '/system/engine' + (force ? '?force=1' : '')),
   checkEngine: () => req('POST', '/system/engine/check'),
-  updateEngine: () => req('POST', '/system/engine/update'),
+  // C226：viaTask 只在用户显式点「改用系统更新任务」时传 true（默认不碰 schtasks）
+  updateEngine: (opts) => req('POST', '/system/engine/update', opts && opts.viaTask ? { viaTask: true } : undefined),
   navigate: (id, url) => req('POST', '/browser/' + id + '/navigate', { url }),
   screenshot: (id) => req('GET', '/browser/' + id + '/screenshot'),
   humanMove: (id, x, y) => req('POST', '/browser/' + id + '/human-move', { x, y }),

@@ -618,10 +618,15 @@ router.post('/system/engine/update', async (req, res) => {
   try {
     const u = req.identityUser;
     identity.assertCan(u && u.id, u && u.currentWorkspaceId, 'profile:manage');
-    const r = await engineInfo.triggerUpdate();
+    // C226：代劳通道（schtasks 系统更新任务）只能由用户显式要求 —— 默认绝不自己开计划任务。
+    // 成因见 engineInfo.js：在受限环境里启动 schtasks 会把整个服务进程树带走，
+    // 于是「点一次触发更新」= 后端消失。默认改为回报 canRetryViaTask，由界面上第二步执行。
+    const viaTask = !!(req.body && req.body.viaTask);
+    const r = await engineInfo.triggerUpdate({ viaTask });
     // C225：失败可归因（non_admin/locked/unknown），审计要能区分，否则排障只能看 UI
     auditReq(req, 'system.engine_update', 'system', 'engine', {
       ok: r.ok, via: r.via, pending: !!r.pending, reason: r.reason || null, code: r.code === undefined ? null : r.code,
+      viaTask: !!viaTask, canRetryViaTask: !!r.canRetryViaTask,
     });
     res.status(r.ok ? 200 : 400).json(r);
   } catch (e) {

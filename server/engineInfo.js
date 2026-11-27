@@ -54,6 +54,30 @@ const GOOGLE_UPDATE_CANDIDATES = [
 // 顺序：UA（Update All）优先，Core 兜底。
 const GU_TASKS = ['GoogleUpdateTaskMachineUA', 'GoogleUpdateTaskMachineCore'];
 
+// C226：代劳通道（schtasks）**默认不自动执行**，只在用户显式要求时走。
+//
+// 背景（2026-11-27 真机事故）：C225 的「直接调用被拒 ⇒ 自动改走 schtasks 全机更新任务」
+// 在受管/受限环境里会踩到进程创建层的策略拦截：拦截不是返回一个错误码给父进程，
+// 而是**把整个服务进程树一起带走**。用户点一次「触发更新」，后端直接消失 ——
+// 界面上既没有失败提示，也没有任何解释（比"更新失败"糟得多，属于把可用性一起赔进去）。
+// 而且这本身违反 C224 的同一条原则：产品不得自己去做用户没让它做的事。
+// 现在：默认只回报 canRetryViaTask=true，由用户在界面上单独点一次「改用系统更新任务」才执行；
+// FPB_ENGINE_UPDATE_TASK=1 可作为逃生阀改回自动（自担风险，见 README）。
+const TASK_CHANNEL_ENV = 'FPB_ENGINE_UPDATE_TASK';
+
+function taskChannelEnabled() {
+  return /^(1|true|on|yes)$/i.test(String(process.env[TASK_CHANNEL_ENV] || '').trim());
+}
+
+// 只做存在性预检（fs.existsSync），**绝不以任何方式启动它** —— 启动就可能触发策略拦截。
+function findSchtasks() {
+  const cands = [];
+  if (process.env.SystemRoot) cands.push(path.join(process.env.SystemRoot, 'System32', 'schtasks.exe'));
+  cands.push('C:/Windows/System32/schtasks.exe');
+  for (const p of cands) { try { if (fs.existsSync(p)) return p; } catch (e) {} }
+  return null;
+}
+
 // Google Update 官方退出码 → 人话。只列**已确认**的码，其余走通用兜底（绝不臆造含义）。
 //   75009 = GOOPDATE_E_NON_ADMIN_USER：本次用户实际命中。
 //     Chrome 装在 C:\Program Files ⇒ system-level install ⇒ 更新需要管理员/SYSTEM；
@@ -140,7 +164,9 @@ function fetchJsonUrl(url, timeoutMs) {
 //   ok:false + reason            ⇒ 'non_admin' | 'locked' | 'not_found' | 'unknown'
 //   ok:false + hint              ⇒ 直接可读的处置建议（人话，不是 stderr）
 //   ok:false + elevateCmd        ⇒ 需要提权时给出可复制的命令
-async function runGoogleUpdate() {
+//   ok:false + canRetryViaTask   ⇒ 还能走系统更新任务（schtasks），由用户再点一次才执行（C226 默认不自动跑）
+async function runGoogleUpdate(opts) {
+  const o = opts || {};
   const exe = GOOGLE_UPDATE_CANDIDATES.find((p) => { try { return fs.existsSync(p); } catch (e) { return false; } });
   if (!exe) {
     return {
@@ -150,6 +176,8 @@ async function runGoogleUpdate() {
       reason: 'not_found',
       via: null,
       pending: false,
+      canRetryViaTask: false,
+      viaTask: false,
     };
   }
 
@@ -171,7 +199,7 @@ async function runGoogleUpdate() {
   });
 
   if (primary.ok) {
-    return { ok: true, error: null, via: exe, pending: false, reason: null, hint: null };
+    return { ok: true, error: null, via: exe, pending: false, reason: null, hint: null, canRetryViaTask: false, viaTask: false };
   }
 
   // 归因：优先用退出码；退出码未知时，只有在「全机安装 + 明确拒绝访问」的情况下才判定 non_admin。
@@ -185,33 +213,54 @@ async function runGoogleUpdate() {
 
   // 代劳通道：全机安装的更新本来就该由 SYSTEM 身份的计划任务做。
   // 普通用户「触发任务」通常是允许的（任务注册时授予了 Users 执行权），且不需要 UAC 弹窗。
+  //
+  // C226：**默认不自动走**。三种状态严格区分：
+  //   · 用户显式点了「改用系统更新任务」（viaTask=true）  ⇒ 执行
+  //   · 逃生阀 FPB_ENGINE_UPDATE_TASK=1                  ⇒ 执行
+  //   · 其余（默认）                                      ⇒ 只回报 canRetryViaTask，交给 UI 让用户决定
+  // 另加存在性预检：本机没有 schtasks.exe 就不试（试了也只会失败，风险却一样）。
   // 注意 fail-soft：这条路径不可用时**不谎报成功**，只把原因记进 fallback 供排障。
   let fallback = null;
   const attempts = [];
-  if (reason === 'non_admin' || reason === 'locked' || reason === 'unknown') {
-    for (const task of GU_TASKS) {
-      let r;
-      try {
-        r = await deps.runTask(task);
-      } catch (e) {
-        r = { ok: false, task, code: null, detail: String(e && e.message || e).slice(0, 160) };
+  let viaTask = false;
+  let canRetryViaTask = false;
+  const fallbackable = reason === 'non_admin' || reason === 'locked' || reason === 'unknown';
+  const wantTask = o.viaTask === true || taskChannelEnabled();
+  if (fallbackable) {
+    const schtasks = (deps.findSchtasks || findSchtasks)();
+    if (!wantTask) {
+      // 默认分支：不动手，只告诉 UI「还有这条路，要不要试你自己决定」
+      canRetryViaTask = !!schtasks;
+    } else if (!schtasks) {
+      fallback = [{ task: GU_TASKS[0], code: null, detail: '本机未找到 schtasks.exe，代劳通道不可用' }];
+    } else {
+      for (const task of GU_TASKS) {
+        let r;
+        try {
+          r = await deps.runTask(task);
+        } catch (e) {
+          r = { ok: false, task, code: null, detail: String(e && e.message || e).slice(0, 160) };
+        }
+        if (r && r.ok) {
+          return {
+            ok: true,
+            error: null,
+            via: 'schtasks:' + task,
+            pending: true,           // 任务已启动，更新在 SYSTEM 上下文里异步进行
+            needsRecheck: true,
+            reason: null,
+            hint: '已交给系统更新任务在后台执行，通常几分钟内完成；完成后再点「检查更新」，并重启服务与新开环境才会用上新内核。',
+            systemInstall,
+            canRetryViaTask: false,
+            viaTask: true,
+          };
+        }
+        attempts.push({ task, code: (r && r.code) || null, detail: (r && r.detail) || null });
       }
-      if (r && r.ok) {
-        return {
-          ok: true,
-          error: null,
-          via: 'schtasks:' + task,
-          pending: true,           // 任务已启动，更新在 SYSTEM 上下文里异步进行
-          needsRecheck: true,
-          reason: null,
-          hint: '已交给系统更新任务在后台执行，通常几分钟内完成；完成后再点「检查更新」，并重启服务与新开环境才会用上新内核。',
-          systemInstall,
-        };
-      }
-      attempts.push({ task, code: (r && r.code) || null, detail: (r && r.detail) || null });
+      // 保留全部尝试过的任务（只留最后一个会掩盖第一个失败的真实原因）
+      fallback = attempts.length ? attempts : null;
+      viaTask = true;
     }
-    // 保留全部尝试过的任务（只留最后一个会掩盖第一个失败的真实原因）
-    fallback = attempts.length ? attempts : null;
   }
 
   const codeText = primary.code !== null ? ('退出码 ' + primary.code) : (primary.killed ? '调用超时' : '调用失败');
@@ -228,6 +277,9 @@ async function runGoogleUpdate() {
     needsRecheck: false,
     systemInstall,
     fallback,
+    // C226：默认只回报「还能走代劳通道」，是否执行由用户单独点一次决定
+    canRetryViaTask,
+    viaTask,
     elevateCmd: systemInstall
       ? 'powershell -NoProfile -Command "Start-Process -FilePath \'' + exe.replace(/'/g, "''")
         + '\' -ArgumentList \'/ua\',\'/installsource\',\'scheduler\' -Verb RunAs"'
@@ -242,6 +294,9 @@ let deps = {
   fetchJson: fetchJsonUrl,
   runUpdate: runGoogleUpdate,
   runTask: runSchtasksTask,   // C225：全机更新计划任务（代劳通道），测试可 mock
+  // C226：代劳通道的存在性预检也可注入 —— 否则「本机没有 schtasks.exe」这条 fail-soft
+  // 分支只能靠一台没装该程序的机器复现，而它恰恰是「不执行的正确理由」。
+  findSchtasks: findSchtasks,
   // C225：主路径的底层调用也纳入注入 —— 否则「退出码归因」这类分支只能靠真机复现，
   // 而真机上普通权限永远只能拿到 75009 一种情况，其余码全部无法覆盖。
   execFile: (file, args, opts, cb) => execFile(file, args, opts, cb),
@@ -256,6 +311,7 @@ function __resetDepsForTest() {
     fetchJson: fetchJsonUrl,
     runUpdate: runGoogleUpdate,
     runTask: runSchtasksTask,
+    findSchtasks: findSchtasks,
     execFile: (file, args, opts, cb) => execFile(file, args, opts, cb),
   };
 }
@@ -388,9 +444,11 @@ async function getStatus(opts) {
   return checkNow();
 }
 
-async function triggerUpdate() {
+async function triggerUpdate(opts) {
+  const o = opts || {};
   const state = readState() || {};
-  const r = await deps.runUpdate();
+  // C226：viaTask 只能由用户显式触发（路由层从 body 取），默认 false ⇒ 绝不自己开计划任务
+  const r = await deps.runUpdate({ viaTask: o.viaTask === true });
   const rec = {
     lastAttemptAt: Date.now(),
     ok: !!r.ok,
@@ -406,6 +464,9 @@ async function triggerUpdate() {
     systemInstall: !!r.systemInstall,
     elevateCmd: r.elevateCmd || null,
     fallback: r.fallback || null,
+    // C226：把「还可以显式走代劳通道」落盘，刷新页面后按钮仍在
+    canRetryViaTask: !!r.canRetryViaTask,
+    viaTask: !!r.viaTask,
   };
   writeState(Object.assign({}, state, { update: rec }));
   // pending 表示更新还没落地（后台任务在跑），此时失效缓存没意义但也无害；
@@ -455,6 +516,10 @@ module.exports = {
   // C225：更新失败归因与诊断（供守护断言，不对外暴露为 API）
   GU_EXIT_REASONS,
   GU_TASKS,
+  // C226：代劳通道默认关（opt-in），这两个只供守护断言，不对外暴露为 API
+  TASK_CHANNEL_ENV,
+  taskChannelEnabled,
+  findSchtasks,
   detectSystemInstall,
   pickUpdaterDiagnostics,
 };

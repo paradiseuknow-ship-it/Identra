@@ -339,11 +339,12 @@ function EngineView({ notify }) {
     catch (e) { notify('检查失败: ' + e.message, false); }
     finally { setBusy(false); }
   };
-  const doUpdate = async () => {
+  const doUpdate = async (opts) => {
+    const viaTask = !!(opts && opts.viaTask);
     setBusy(true);
     setUpdateFail(null);
     try {
-      const r = await api.updateEngine();
+      const r = await api.updateEngine({ viaTask });
       if (r.ok) {
         notify(r.pending
           ? '已交给系统更新任务在后台执行，几分钟后点「检查更新」看结果'
@@ -382,7 +383,7 @@ function EngineView({ notify }) {
         <span>浏览器内核</span>
         <span>
           <button disabled={busy} onClick={recheck} className="text-xs px-2 py-1 bg-white/[0.06] hover:bg-white/[0.1] rounded mr-2 text-slate-300 border border-edge/60 disabled:opacity-50">检查更新</button>
-          <button disabled={busy || !st || st.level === 'up-to-date'} onClick={doUpdate} className="text-xs px-2 py-1 bg-sky-600 hover:bg-sky-500 text-white rounded disabled:opacity-40">触发更新</button>
+          <button disabled={busy || !st || st.level === 'up-to-date'} onClick={() => doUpdate()} className="text-xs px-2 py-1 bg-sky-600 hover:bg-sky-500 text-white rounded disabled:opacity-40">触发更新</button>
         </span>
       </div>
       {!st && <div className="text-gray-400 text-sm">检测中…</div>}
@@ -419,6 +420,28 @@ function EngineView({ notify }) {
               {updateFail.error && updateFail.hint && (
                 <div className="text-[11px] text-slate-500 mt-1 break-words">技术细节：{updateFail.error}</div>
               )}
+              {/* C226：代劳通道改为显式第二步。C225 时它是自动执行的，而它启动的
+                  schtasks 在受限环境里会被策略拦截并连带杀掉整个服务 —— 用户点一次
+                  「触发更新」，后端直接消失。现在只有用户在这里再点一次才会执行。 */}
+              {updateFail.canRetryViaTask && (
+                <div className="mt-2 pt-2 border-t border-rose-500/20">
+                  <div className="text-[11px] text-slate-400 leading-relaxed">
+                    另一条路：让 Windows 自带的更新计划任务
+                    <span className="font-mono text-slate-300"> GoogleUpdateTaskMachineUA </span>
+                    代劳（以 SYSTEM 身份跑，不需要 UAC）。点下面按钮才会执行。
+                  </div>
+                  <button
+                    disabled={busy}
+                    onClick={() => doUpdate({ viaTask: true })}
+                    className="mt-1.5 text-[11px] px-2 py-1 rounded bg-white/[0.06] hover:bg-white/[0.12] text-slate-200 border border-edge/60 disabled:opacity-40"
+                  >改用系统更新任务重试</button>
+                </div>
+              )}
+              {Array.isArray(updateFail.fallback) && updateFail.fallback.length > 0 && (
+                <div className="text-[11px] text-amber-300/80 mt-1 break-words">
+                  系统更新任务也未能启动：{updateFail.fallback.map((x) => (x.task || '任务') + (x.detail ? '（' + x.detail + '）' : x.code ? '（错误码 ' + x.code + '）' : '')).join('；')}
+                </div>
+              )}
               <button onClick={() => setUpdateFail(null)} className="text-[11px] text-slate-500 hover:text-slate-300 mt-1.5">知道了</button>
             </div>
           )}
@@ -430,6 +453,8 @@ function EngineView({ notify }) {
                 ? (st.update.pending ? '已交给系统更新任务，后台执行中' : '已触发系统更新器')
                 : ('失败（' + (st.update.reason === 'non_admin' ? '权限不足' : st.update.reason === 'locked' ? '更新器被占用' : '未归因') + '）')}
               {st.update.pending && <span className="text-slate-500"> · 完成后请点「检查更新」</span>}
+              {!st.update.ok && st.update.canRetryViaTask && <span className="text-slate-500"> · 可改用系统更新任务重试</span>}
+              {!st.update.ok && st.update.viaTask && <span className="text-slate-500"> · 系统更新任务也未能启动</span>}
             </div>
           )}
 
