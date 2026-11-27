@@ -29,6 +29,10 @@ async function req(method, url, body) {
     const err = new Error(data.detail || data.error || res.statusText);
     err.status = res.status; // C49：401（未登录/会话过期）等状态码透传给调用方做登录门控
     err.code = data.error;
+    // C225：可归因失败（如内核更新 75009 非管理员）会把处置建议放在 hint、
+    // 技术摘要放在 error；只留 message 会丢掉 hint，调用方无法给出可操作指引。
+    // 挂整个响应体，调用方可按需取用（不影响既有 err.message / err.status 语义）。
+    err.body = data;
     throw err;
   }
   return data;

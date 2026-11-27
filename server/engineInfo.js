@@ -48,6 +48,74 @@ const GOOGLE_UPDATE_CANDIDATES = [
   'C:/Program Files/Google/Update/GoogleUpdate.exe',
 ];
 
+// Windows 上 Google 为「全机安装」的产品注册的更新任务（以 SYSTEM 身份运行）。
+// 普通用户直接跑 GoogleUpdate.exe /ua 更新全机安装的 Chrome 会被拒（见下 GU_EXIT_REASONS[75009]），
+// 但**触发这个计划任务**是官方设计的代劳通道：任务本身是 SYSTEM 身份，联网与落盘都在它有权限的上下文里做。
+// 顺序：UA（Update All）优先，Core 兜底。
+const GU_TASKS = ['GoogleUpdateTaskMachineUA', 'GoogleUpdateTaskMachineCore'];
+
+// Google Update 官方退出码 → 人话。只列**已确认**的码，其余走通用兜底（绝不臆造含义）。
+//   75009 = GOOPDATE_E_NON_ADMIN_USER：本次用户实际命中。
+//     Chrome 装在 C:\Program Files ⇒ system-level install ⇒ 更新需要管理员/SYSTEM；
+//     普通权限运行会在 100ms 内直接失败（实测 103ms，不是网络问题）。
+//   75001/75002/75003 = 取/建更新锁失败：通常是另一个更新进程正在跑。
+const GU_EXIT_REASONS = {
+  75001: { reason: 'locked', hint: '另一个 Google 更新进程正在运行，等几分钟再试。' },
+  75002: { reason: 'locked', hint: '另一个 Google 更新进程正在运行，等几分钟再试。' },
+  75003: { reason: 'locked', hint: '另一个 Google 更新进程正在运行，等几分钟再试。' },
+  75009: {
+    reason: 'non_admin',
+    hint: 'Chrome 是装在 Program Files 的全机版本，当前服务是普通权限，无法直接更新它。'
+      + '最省事：在 Chrome 里打开 chrome://settings/help 让它自己检查更新（系统更新服务会代劳）；'
+      + '或者「以管理员身份运行」本服务后再点一次「触发更新」。',
+  },
+};
+
+// 全机安装判定：路径在 Program Files 下 ⇒ system-level（更新需管理员）。
+// 用户级安装（%LOCALAPPDATA%\Google\Chrome）则可直接更新。
+function detectSystemInstall(chromePath) {
+  const p = String(chromePath || '').replace(/\//g, '\\').toLowerCase();
+  return /^[a-z]:\\program files( \(x86\))?\\google\\chrome\\/.test(p);
+}
+
+// 从 Google Updater 的 stderr 里挑**与更新结果有关**的行。
+// 背景：它把内部调试日志（VERBOSE1/2）全部写到 stderr，一次调用 40+ 行，
+// 原实现整坨塞进 err.message 再截 200 字 —— 用户看到的是一句被切断的
+// "Failed to write security d..."（那是它自己写 event_history 日志失败，与更新成败无关）。
+// 这里只保留 ERROR/FATAL 且剔除非结果性噪音，去重、限条数、限长。
+function pickUpdaterDiagnostics(stderr, maxLines, maxLen) {
+  const lines = String(stderr || '').split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+  const noise = /crash_client|crashpad|event_history|updater_history|logging not initialized|crash_reporter|usage_stats/i;
+  const seen = new Set();
+  const out = [];
+  for (const raw of lines) {
+    if (/VERBOSE\d?/i.test(raw)) continue;      // 内部调试噪音（含写日志失败）
+    if (noise.test(raw)) continue;
+    if (!/ERROR|FATAL/i.test(raw)) continue;
+    // 去掉 "[pid:tid:date/time:SEVERITY:file:line] " 前缀，只留信息本体
+    const msg = raw.replace(/^\[[^\]]*\]\s*/, '').trim();
+    if (!msg || seen.has(msg)) continue;
+    seen.add(msg);
+    out.push(msg);
+    if (out.length >= (maxLines || 3)) break;
+  }
+  let s = out.join(' | ');
+  if (s.length > (maxLen || 240)) s = s.slice(0, maxLen || 240) + '…';
+  return s;
+}
+
+function runSchtasksTask(name) {
+  return new Promise((resolve) => {
+    execFile('schtasks.exe', ['/Run', '/TN', name], { timeout: 15000, windowsHide: true }, (err, stdout, stderr) => {
+      if (err) {
+        const detail = pickUpdaterDiagnostics(stderr, 2, 160) || String(stdout || '').trim().slice(0, 120);
+        return resolve({ ok: false, task: name, code: (err && err.code) || null, detail: detail || null });
+      }
+      resolve({ ok: true, task: name, code: 0, detail: null });
+    });
+  });
+}
+
 function fetchJsonUrl(url, timeoutMs) {
   return new Promise((resolve, reject) => {
     const req = https.get(url, { timeout: timeoutMs || 8000 }, (res) => {
@@ -63,22 +131,108 @@ function fetchJsonUrl(url, timeoutMs) {
   });
 }
 
-function runGoogleUpdate() {
+// C225：触发内核更新。失败不再把 Google Updater 的原始 stderr 抛给用户，而是给出
+// 「为什么失败 + 现在该做什么」；并在直接调用被拒时自动走全机更新的代劳通道。
+//
+// 返回结构（全部可选字段都有明确语义，UI 据此分档展示）：
+//   ok:true  + pending:true      ⇒ 更新已在后台进行（计划任务），几分钟后重新检测才看得见结果
+//   ok:true  + pending:false     ⇒ 更新器已受理，同样需重启 Chrome/服务才生效
+//   ok:false + reason            ⇒ 'non_admin' | 'locked' | 'not_found' | 'unknown'
+//   ok:false + hint              ⇒ 直接可读的处置建议（人话，不是 stderr）
+//   ok:false + elevateCmd        ⇒ 需要提权时给出可复制的命令
+async function runGoogleUpdate() {
   const exe = GOOGLE_UPDATE_CANDIDATES.find((p) => { try { return fs.existsSync(p); } catch (e) { return false; } });
   if (!exe) {
-    return Promise.resolve({
+    return {
       ok: false,
-      error: '未找到 Google Update（GoogleUpdate.exe）。请手动打开 chrome://settings/help 触发更新。',
+      error: '未找到 Google Update（GoogleUpdate.exe）。',
+      hint: '请在 Chrome 地址栏打开 chrome://settings/help 检查更新；若 Chromium 是自行下载的，请手动替换内核目录。',
+      reason: 'not_found',
       via: null,
-    });
+      pending: false,
+    };
   }
-  return new Promise((resolve) => {
+
+  // 是否为全机安装（决定「permission denied 是否等于 non_admin」）
+  let systemInstall = false;
+  try { systemInstall = detectSystemInstall(deps.chromePath()); } catch (e) {}
+
+  const primary = await new Promise((resolve) => {
     // /ua = update all（官方更新器参数），/installsource scheduler = 走计划任务来源
-    execFile(exe, ['/ua', '/installsource', 'scheduler'], { timeout: 30000, windowsHide: true }, (err) => {
-      if (err) return resolve({ ok: false, error: String(err.message || err).slice(0, 200), via: exe });
-      resolve({ ok: true, error: null, via: exe });
+    deps.execFile(exe, ['/ua', '/installsource', 'scheduler'], { timeout: 30000, windowsHide: true }, (err, stdout, stderr) => {
+      if (!err) return resolve({ ok: true, code: 0 });
+      resolve({
+        ok: false,
+        code: (err && typeof err.code === 'number') ? err.code : null,
+        killed: !!(err && err.killed),
+        detail: pickUpdaterDiagnostics(stderr, 3, 240),
+      });
     });
   });
+
+  if (primary.ok) {
+    return { ok: true, error: null, via: exe, pending: false, reason: null, hint: null };
+  }
+
+  // 归因：优先用退出码；退出码未知时，只有在「全机安装 + 明确拒绝访问」的情况下才判定 non_admin。
+  const known = primary.code !== null ? GU_EXIT_REASONS[primary.code] : null;
+  let reason = known ? known.reason : 'unknown';
+  let hint = known ? known.hint : null;
+  if (!known && systemInstall && /拒绝访问|access is denied|0x5\b/i.test(primary.detail || '')) {
+    reason = 'non_admin';
+    hint = GU_EXIT_REASONS[75009].hint;
+  }
+
+  // 代劳通道：全机安装的更新本来就该由 SYSTEM 身份的计划任务做。
+  // 普通用户「触发任务」通常是允许的（任务注册时授予了 Users 执行权），且不需要 UAC 弹窗。
+  // 注意 fail-soft：这条路径不可用时**不谎报成功**，只把原因记进 fallback 供排障。
+  let fallback = null;
+  const attempts = [];
+  if (reason === 'non_admin' || reason === 'locked' || reason === 'unknown') {
+    for (const task of GU_TASKS) {
+      let r;
+      try {
+        r = await deps.runTask(task);
+      } catch (e) {
+        r = { ok: false, task, code: null, detail: String(e && e.message || e).slice(0, 160) };
+      }
+      if (r && r.ok) {
+        return {
+          ok: true,
+          error: null,
+          via: 'schtasks:' + task,
+          pending: true,           // 任务已启动，更新在 SYSTEM 上下文里异步进行
+          needsRecheck: true,
+          reason: null,
+          hint: '已交给系统更新任务在后台执行，通常几分钟内完成；完成后再点「检查更新」，并重启服务与新开环境才会用上新内核。',
+          systemInstall,
+        };
+      }
+      attempts.push({ task, code: (r && r.code) || null, detail: (r && r.detail) || null });
+    }
+    // 保留全部尝试过的任务（只留最后一个会掩盖第一个失败的真实原因）
+    fallback = attempts.length ? attempts : null;
+  }
+
+  const codeText = primary.code !== null ? ('退出码 ' + primary.code) : (primary.killed ? '调用超时' : '调用失败');
+  return {
+    ok: false,
+    // error 只放技术摘要（码 + 过滤后的诊断行）；人话在 hint。绝不放 40 行 VERBOSE 日志。
+    error: codeText + (primary.detail ? '；' + primary.detail : ''),
+    hint: hint || '未能自动更新内核。可在 Chrome 打开 chrome://settings/help 手动检查更新，或手动替换内核目录。',
+    reason,
+    code: primary.code,
+    detail: primary.detail || null,
+    via: exe,
+    pending: false,
+    needsRecheck: false,
+    systemInstall,
+    fallback,
+    elevateCmd: systemInstall
+      ? 'powershell -NoProfile -Command "Start-Process -FilePath \'' + exe.replace(/'/g, "''")
+        + '\' -ArgumentList \'/ua\',\'/installsource\',\'scheduler\' -Verb RunAs"'
+      : null,
+  };
 }
 
 let deps = {
@@ -87,6 +241,10 @@ let deps = {
   invalidateVersionCache: () => require('./browserManager').invalidateChromeVersionCache(),
   fetchJson: fetchJsonUrl,
   runUpdate: runGoogleUpdate,
+  runTask: runSchtasksTask,   // C225：全机更新计划任务（代劳通道），测试可 mock
+  // C225：主路径的底层调用也纳入注入 —— 否则「退出码归因」这类分支只能靠真机复现，
+  // 而真机上普通权限永远只能拿到 75009 一种情况，其余码全部无法覆盖。
+  execFile: (file, args, opts, cb) => execFile(file, args, opts, cb),
 };
 
 function __setDepsForTest(d) { deps = Object.assign({}, deps, d || {}); }
@@ -97,6 +255,8 @@ function __resetDepsForTest() {
     invalidateVersionCache: () => require('./browserManager').invalidateChromeVersionCache(),
     fetchJson: fetchJsonUrl,
     runUpdate: runGoogleUpdate,
+    runTask: runSchtasksTask,
+    execFile: (file, args, opts, cb) => execFile(file, args, opts, cb),
   };
 }
 
@@ -178,6 +338,8 @@ function buildStatus(state) {
     current: cur,
     chromePath,
     chromeExists: chromePath ? (() => { try { return fs.existsSync(chromePath); } catch (e) { return false; } })() : false,
+    // C225：全机安装（Program Files）⇒ 更新需要管理员，UI 据此提前说明，别等失败才发现
+    systemInstall: detectSystemInstall(chromePath),
     latest,
     source: (state && state.source) || null,
     checkedAt: (state && state.checkedAt) || null,
@@ -229,9 +391,26 @@ async function getStatus(opts) {
 async function triggerUpdate() {
   const state = readState() || {};
   const r = await deps.runUpdate();
-  const rec = { lastAttemptAt: Date.now(), ok: !!r.ok, error: r.error || null, via: r.via || null };
+  const rec = {
+    lastAttemptAt: Date.now(),
+    ok: !!r.ok,
+    error: r.error || null,
+    via: r.via || null,
+    // C225：分档字段（UI 据此显示「为什么失败 / 该做什么 / 是否还在后台跑」）
+    reason: r.reason || null,
+    hint: r.hint || null,
+    pending: !!r.pending,
+    needsRecheck: !!r.needsRecheck,
+    code: r.code === undefined ? null : r.code,
+    detail: r.detail || null,
+    systemInstall: !!r.systemInstall,
+    elevateCmd: r.elevateCmd || null,
+    fallback: r.fallback || null,
+  };
   writeState(Object.assign({}, state, { update: rec }));
-  if (rec.ok) {
+  // pending 表示更新还没落地（后台任务在跑），此时失效缓存没意义但也无害；
+  // 真正的版本变化由 getChromeVersion 的 mtime 戳自动感知，无需人工失效。
+  if (rec.ok && !rec.pending) {
     try { deps.invalidateVersionCache(); } catch (e) {}
   }
   return rec;
@@ -273,4 +452,9 @@ module.exports = {
   __resetDepsForTest,
   SOURCES,
   GOOGLE_UPDATE_CANDIDATES,
+  // C225：更新失败归因与诊断（供守护断言，不对外暴露为 API）
+  GU_EXIT_REASONS,
+  GU_TASKS,
+  detectSystemInstall,
+  pickUpdaterDiagnostics,
 };

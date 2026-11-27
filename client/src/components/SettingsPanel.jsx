@@ -324,6 +324,9 @@ const fmtBytes = (n) => {
 function EngineView({ notify }) {
   const [st, setSt] = useState(null);
   const [busy, setBusy] = useState(false);
+  // C225：更新失败的可操作说明（reason/hint/elevateCmd）。与 Toast 并存：
+  // Toast 一闪而过，而「该怎么做」需要留在页面上让用户照着做。
+  const [updateFail, setUpdateFail] = useState(null);
   const load = React.useCallback(async (force) => {
     try { setSt(await api.getEngineStatus(!!force)); }
     catch (e) { notify('内核版本查询失败: ' + e.message, false); }
@@ -338,13 +341,30 @@ function EngineView({ notify }) {
   };
   const doUpdate = async () => {
     setBusy(true);
+    setUpdateFail(null);
     try {
       const r = await api.updateEngine();
-      if (r.ok) notify('已触发系统 Google 更新器：更新完成后重启浏览器才会生效');
-      else notify('无法自动更新：' + (r.error || '未知原因'), false);
-      await load(true);
-    } catch (e) { notify('触发更新失败: ' + e.message, false); }
-    finally { setBusy(false); }
+      if (r.ok) {
+        notify(r.pending
+          ? '已交给系统更新任务在后台执行，几分钟后点「检查更新」看结果'
+          : '已触发系统 Google 更新器：更新完成后需重启服务与新开环境才生效');
+        await load(false);
+      } else {
+        // 兼容「200 + ok:false」形态（服务端目前用 400，见下面 catch）
+        setUpdateFail(r);
+        notify('无法自动更新：' + (r.hint || r.error || '未知原因'), false);
+        await load(false);
+      }
+    } catch (e) {
+      // C225：服务端 400 携带结构化归因（hint / elevateCmd / reason），
+      // 只展示 e.message 会把「该怎么做」丢掉，用户只能看到一行技术摘要。
+      const b = (e && e.body) || null;
+      setUpdateFail(b && (b.hint || b.error) ? b : { hint: e.message, error: null, reason: null, elevateCmd: null });
+      notify('无法自动更新：' + ((b && b.hint) || e.message), false);
+      await load(false);
+    } finally {
+      setBusy(false);
+    }
   };
 
   const badge = (() => {
@@ -384,13 +404,46 @@ function EngineView({ notify }) {
           </div>
           {st.error && <div className="text-xs text-amber-300 break-words">最近一次在线检测失败：{st.error}（当前显示的是上次成功结果，不代表已最新）</div>}
           {!st.chromeExists && <div className="text-xs text-rose-300">未找到内核可执行文件：{st.chromePath || '（路径未知）'}</div>}
-          {st.update && st.update.lastAttemptAt && (
-            <div className="text-xs text-slate-400">
-              上次更新尝试：{new Date(st.update.lastAttemptAt).toLocaleString()} · {st.update.ok ? '已触发成功' : '失败：' + (st.update.error || '')}
+
+          {/* C225：更新失败要给出「为什么 + 现在该做什么」，而不是一行被截断的更新器内部日志 */}
+          {updateFail && (
+            <div className="rounded border border-rose-500/30 bg-rose-500/[0.07] px-2.5 py-2">
+              <div className="text-xs text-rose-300 font-medium">未能自动更新内核</div>
+              <div className="text-xs text-slate-300 mt-1 leading-relaxed">{updateFail.hint || updateFail.error || '未知原因'}</div>
+              {updateFail.elevateCmd && (
+                <div className="mt-1.5">
+                  <div className="text-[11px] text-slate-400">以管理员执行（复制到 PowerShell 运行，会弹 UAC 确认）：</div>
+                  <code className="block text-[11px] font-mono text-slate-200 bg-black/40 rounded px-1.5 py-1 mt-0.5 break-all select-all">{updateFail.elevateCmd}</code>
+                </div>
+              )}
+              {updateFail.error && updateFail.hint && (
+                <div className="text-[11px] text-slate-500 mt-1 break-words">技术细节：{updateFail.error}</div>
+              )}
+              <button onClick={() => setUpdateFail(null)} className="text-[11px] text-slate-500 hover:text-slate-300 mt-1.5">知道了</button>
             </div>
           )}
+
+          {st.update && st.update.lastAttemptAt && (
+            <div className="text-xs text-slate-400">
+              上次更新尝试：{new Date(st.update.lastAttemptAt).toLocaleString()} ·{' '}
+              {st.update.ok
+                ? (st.update.pending ? '已交给系统更新任务，后台执行中' : '已触发系统更新器')
+                : ('失败（' + (st.update.reason === 'non_admin' ? '权限不足' : st.update.reason === 'locked' ? '更新器被占用' : '未归因') + '）')}
+              {st.update.pending && <span className="text-slate-500"> · 完成后请点「检查更新」</span>}
+            </div>
+          )}
+
           <div className="text-[11px] text-gray-400 pt-1 border-t border-edge/60">
-            内核版本必须与伪造的 UA / Client Hints 一致。内核落后会让版本号成为可识别的特征（旧版本 Chrome 在真实流量里占比过低），所以定期更新内核属于反检测基础维护。更新由系统自带 Google Update 完成，更新后需重启服务与新开环境才会使用新内核。
+            内核版本必须与伪造的 UA / Client Hints 一致。
+            {st.level === 'patch'
+              ? <> 当前只差<b className="text-slate-300">补丁号</b>：UA 的版本号按 C198 冻结为 <span className="font-mono">X.0.0.0</span>，不含补丁号，所以对指纹特征几乎没有影响，主要意义是安全补丁 —— 方便时更新即可，不必焦急。</>
+              : (st.level === 'build' || st.level === 'major')
+                ? <> 当前落后已跨<b className="text-rose-300">构建号/大版本</b>：UA 主版本会与真实流量分布脱节（旧版本 Chrome 占比过低本身就是特征），属于必须处理的指纹风险。</>
+                : <> 内核落后会让版本号成为可识别的特征，所以定期更新内核属于反检测基础维护。</>}
+            {st.systemInstall && (
+              <> 当前 Chrome 是装在 Program Files 的<b className="text-slate-300">全机安装版</b>，更新需要管理员权限 —— 普通权限点「触发更新」会被系统更新器直接拒绝（退出码 75009）。</>
+            )}
+            {' '}更新后需重启服务与新开环境才会使用新内核。
           </div>
         </div>
       )}

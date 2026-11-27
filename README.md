@@ -148,6 +148,33 @@ data/                 # 运行时存储（gitignore）
 - **交付**：C26 治理中心上线 —— API Key 自管 / 安全审计日志 / 工作空间与成员 RBAC（C25 经验包导出导入、C24 智能记忆面板、C23 执行引擎面板、C22 数据备份恢复 均已上线）
 - **交付**：C14 系统设置中心上线 —— API key / 模型配置 UI 化（密文落盘 + 保存即生效 + 连通测试 + env 对账）
 
+## 内核版本与更新
+产品不内置 Chromium，直接使用本机安装的 Google Chrome（`C:/Program Files/Google/Chrome/Application/chrome.exe`），
+伪造的 UA / Client Hints 会对齐到该引擎的真实版本（`fp/uaVersion.alignUaToEngine`，UA 里的版本号冻结为 `X.0.0.0`）。
+「系统设置 → 浏览器内核」会每 24 小时对比 Chrome for Testing 的官方稳定版并分级提示落后程度。
+
+**落后要怎么理解（别一刀切焦虑）：**
+
+| 级别 | 含义 | 对指纹的影响 |
+|---|---|---|
+| `patch`（只差补丁号） | 主版本与构建号相同，如 158.0.8127.36 → .88 | **几乎无**：UA 冻结为 `X.0.0.0`，不含补丁号。主要是安全补丁，方便时更新即可 |
+| `build` / `major` | 跨构建号或大版本 | **必须处理**：UA 主版本与真实流量分布脱节，旧版本占比过低本身就是特征 |
+
+**为什么点「触发更新」会失败（退出码 75009）：**
+
+Chrome 装在 `Program Files` 属**全机安装（system-level）**，更新需要管理员/SYSTEM 权限。
+服务以普通用户运行时，`GoogleUpdate.exe /ua` 会在约 100ms 内直接返回 `75009 = GOOPDATE_E_NON_ADMIN_USER`，
+**与网络无关**。产品对此的处置顺序：
+
+1. `GoogleUpdate.exe /ua /installsource scheduler` —— 直接更新；
+2. 被拒时改用系统注册的全机更新任务 `GoogleUpdateTaskMachineUA`（以 SYSTEM 身份运行，无需 UAC 弹窗），
+   成功则状态为「已交给系统更新任务，后台执行中」（`pending`，**不代表已更新完**）；
+3. 两条都不通时，界面上直接给可操作路径：打开 `chrome://settings/help` 让它自己检查更新，
+   或复制界面提供的 `-Verb RunAs` 提权命令执行；以管理员身份运行本服务后再点一次同样可行。
+
+> 用户级安装的 Chrome（`%LOCALAPPDATA%\Google\Chrome`）不需要管理员权限，可直接更新。
+> 更新完成后需**重启服务并新开环境**才会用上新内核（已运行的环境仍持有旧进程）。
+
 ## 合规与安全
 - 指纹伪装 + 自动化是**双用途**能力：适用于自测注册/支付流程、管理你拥有或获明确授权的账号、无障碍自动化等合法场景。
 - **请只对你拥有或获明确授权的账号/卡号使用，并遵守目标网站的 ToS。**
@@ -160,6 +187,9 @@ data/                 # 运行时存储（gitignore）
 | `DEEPSEEK_API_KEY` | AI 任务必填 | DeepSeek API key（**推荐直接在 UI「系统设置」里配置**，密文落盘、保存即生效；缺省时 AI 任务 fail-fast，Profile 管理不受影响） |
 | `FPB_MASTER_KEY` | 建议 | 保险库主密钥（base64 32 字节）；不设则一次性内存密钥 |
 | `FPB_NATIVE_CHROME` | 可选 | 指向 native patched chrome.exe（启用 16-B Native 身份架构） |
+| `FPB_ENGINE_CHECK_INTERVAL_MS` | 可选 | 内核版本定期检测间隔（默认 24 小时） |
+| `FPB_ENGINE_STATE_TTL_MS` | 可选 | 状态缓存有效期（默认 12 小时；期内打开设置页不打网络） |
+| `FPB_DISABLE_ENGINE_CHECK` | 可选 | 设为 `1` 关闭内核定期检测（离线环境用，不影响手动「检查更新」） |
 | `FPB_SCENARIO_DIR` / `FPB_POOL_FILE` | 可选 | 基准任务池覆盖（v2 池） |
 
 完整变量清单见 `.env.example`。

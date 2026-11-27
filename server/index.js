@@ -619,7 +619,10 @@ router.post('/system/engine/update', async (req, res) => {
     const u = req.identityUser;
     identity.assertCan(u && u.id, u && u.currentWorkspaceId, 'profile:manage');
     const r = await engineInfo.triggerUpdate();
-    auditReq(req, 'system.engine_update', 'system', 'engine', { ok: r.ok, via: r.via });
+    // C225：失败可归因（non_admin/locked/unknown），审计要能区分，否则排障只能看 UI
+    auditReq(req, 'system.engine_update', 'system', 'engine', {
+      ok: r.ok, via: r.via, pending: !!r.pending, reason: r.reason || null, code: r.code === undefined ? null : r.code,
+    });
     res.status(r.ok ? 200 : 400).json(r);
   } catch (e) {
     res.status(e.status || 500).json({ ok: false, error: e.status === 401 ? 'UNAUTHORIZED' : String(e.message || e).slice(0, 200) });
