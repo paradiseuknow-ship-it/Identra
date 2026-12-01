@@ -199,6 +199,7 @@ Chrome 装在 `Program Files` 属**全机安装（system-level）**，更新需�
 | `FPB_ENGINE_STATE_TTL_MS` | 可选 | 状态缓存有效期（默认 12 小时；期内打开设置页不打网络） |
 | `FPB_DISABLE_ENGINE_CHECK` | 可选 | 设为 `1` 关闭内核定期检测（离线环境用，不影响手动「检查更新」） |
 | `FPB_ENGINE_UPDATE_TASK` | 可选 | 设为 `1` 恢复「被拒即自动调用系统更新计划任务」（默认关，见上节 C226 说明） |
+| `FPB_EGRESS_BUDGET_MS` | 可选 | 启动时「代理出口 IP 探测」的总时间预算，默认 `30000`（最小 3000）。代理半死时决定「点启动多久报错」，不影响正常代理 |
 | `FPB_SCENARIO_DIR` / `FPB_POOL_FILE` | 可选 | 基准任务池覆盖（v2 池） |
 
 完整变量清单见 `.env.example`。

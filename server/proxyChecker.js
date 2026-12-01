@@ -36,6 +36,18 @@ function destroyQuietly(sock) {
   try { if (sock) sock.destroy(); } catch (e) { /* 已销毁/非法态忽略 */ }
 }
 
+// 出口探测的时间预算（C228）。
+// 真机事故：代理「接受 TCP 但永不回应」时，旧实现的 2 协议 x 2 次 x 2 策略 x 15s 超时
+// 让「点启动」在界面上卡 **132 秒** 才报错 —— 用户完全无法区分「代理挂了」和「产品坏了」。
+const EGRESS_TOTAL_BUDGET_MS = 30 * 1000;   // 单次启动的出口探测总预算
+const EGRESS_ATTEMPT_MS = 8 * 1000;         // 单次尝试（含 443/80 两策略）的预算
+const EGRESS_MIN_ATTEMPT_MS = 3000;         // 剩余预算低于此值就不再发起新尝试
+
+function egressBudgetMs() {
+  const v = Number(process.env.FPB_EGRESS_BUDGET_MS);
+  return Number.isFinite(v) && v >= 3000 ? v : EGRESS_TOTAL_BUDGET_MS;
+}
+
 // 在已建立的 TCP socket 上发一次 HTTP CONNECT 等待网关应答。
 // C58：非 200 判定必须等完整三位状态码 —— 旧负向前瞻 /HTTP\/1\.[01] (?!200)/ 在
 // TCP 分包（先到 "HTTP/1.1 2"）时把合法 200 误判为拒绝。
@@ -108,7 +120,8 @@ function tlsOver(socket, servername) {
 // 注意：很多住宅/HTTP 代理只放行 HTTPS(443) 隧道，明文 80 会被 RST（read ECONNRESET），
 // 所以优先 443，失败再回退 80 明文，与 AdsPower 等真实浏览器的探测方式一致。
 const IPIFY = { host: 'api.ipify.org', port: 443, path: '/?format=json' };
-async function fetchEgressIpViaProxy(proxy) {
+async function fetchEgressIpViaProxy(proxy, opts) {
+  const o = opts || {};
   const parts = proxyToParts(proxy);
   if (!parts) throw new Error('no proxy');
   let authHeader = '';
@@ -121,6 +134,8 @@ async function fetchEgressIpViaProxy(proxy) {
     { port: 443, useTls: true },
     { port: 80, useTls: false },
   ];
+  // C228：单次尝试的时间预算按策略数均分，最低 1.5s（低于此值基本不可能握手成功）。
+  const perStrategyMs = Math.max(1500, Math.floor((o.budgetMs || EGRESS_ATTEMPT_MS) / strategies.length));
   let lastErr;
   for (const s of strategies) {
     // C58：本策略内创建的所有 socket 记账，失败路径统一销毁（旧实现从不销毁 → 悬挂泄漏）
@@ -133,21 +148,26 @@ async function fetchEgressIpViaProxy(proxy) {
           proxy: socksProxyInfo(parts),
           command: 'connect',
           destination: { host: IPIFY.host, port: s.port },
-          timeout: 15000,
+          timeout: perStrategyMs,
         });
         socksSock = info.socket;
         tlsSock = s.useTls ? await tlsOver(info.socket, IPIFY.host) : null;
         const sock = tlsSock || info.socket;
-        return await httpGetOverSocket(sock, IPIFY.host, IPIFY.path);
+        return await httpGetOverSocket(sock, IPIFY.host, IPIFY.path, perStrategyMs);
       }
 
       // HTTP / HTTPS 代理：CONNECT 隧道，再（可选）TLS + GET
       conn = net.connect(parts.port, parts.host);
-      await new Promise((res, rej) => { conn.once('connect', res); conn.once('error', rej); });
+      await new Promise((res, rej) => {
+        // C228：TCP 建连本身也要有上限，否则「SYN 无人应答」会把整个预算吃光。
+        conn.setTimeout(perStrategyMs, () => rej(new Error('proxy tcp connect timeout')));
+        conn.once('connect', res);
+        conn.once('error', rej);
+      });
       conn.write(`CONNECT ${IPIFY.host}:${s.port} HTTP/1.1\r\nHost: ${IPIFY.host}\r\n${authHeader}\r\n`);
-      await waitForConnect(conn, /HTTP\/1\.[01] 200/);
+      await waitForConnect(conn, /HTTP\/1\.[01] 200/, perStrategyMs);
       tlsSock = s.useTls ? await tlsOver(conn, IPIFY.host) : null;
-      return await httpGetOverSocket(tlsSock || conn, IPIFY.host, IPIFY.path);
+      return await httpGetOverSocket(tlsSock || conn, IPIFY.host, IPIFY.path, perStrategyMs);
     } catch (e) {
       lastErr = e;
       destroyQuietly(tlsSock);
@@ -214,22 +234,42 @@ async function getEgressIp(proxy) {
   }
 
   // 有代理：自动尝试 socks5→http（或 http→socks5），只走代理，绝不回退直连。
+  // C228：整段探测有**总预算**（默认 30s，FPB_EGRESS_BUDGET_MS 可调）。代理半死时
+  // 宁可快速失败并说清每种协议各自的失败原因，也不要让用户在「启动中」干等两分钟。
   const preferred = (proxy.type || 'http').toLowerCase();
   const order = preferred === 'socks5' ? ['socks5', 'http'] : ['http', 'socks5'];
-  let lastErr;
+  const startedAt = Date.now();
+  const deadline = startedAt + egressBudgetMs();
+  const attempts = [];
+  let lastErr = null;
   for (const type of order) {
     for (let i = 0; i < 2; i++) {
+      const remain = deadline - Date.now();
+      if (remain < EGRESS_MIN_ATTEMPT_MS) break;
+      const attemptStart = Date.now();
       try {
-        const body = await fetchEgressIpViaProxy({ ...proxy, type });
+        const body = await fetchEgressIpViaProxy({ ...proxy, type }, { budgetMs: Math.min(remain, EGRESS_ATTEMPT_MS) });
         const ip = JSON.parse(body).ip;
         if (ip) return ip;
+        attempts.push({ type, ms: Date.now() - attemptStart, err: '返回体无 ip 字段' });
       } catch (e) {
         lastErr = e;
-        await new Promise((r) => setTimeout(r, 800));
+        attempts.push({ type, ms: Date.now() - attemptStart, err: String((e && e.message) || e) });
+        const left = deadline - Date.now();
+        if (left > EGRESS_MIN_ATTEMPT_MS) {
+          await new Promise((r) => setTimeout(r, Math.min(800, left - EGRESS_MIN_ATTEMPT_MS)));
+        }
       }
     }
   }
-  throw lastErr || new Error('代理出口 IP 解析失败');
+  const spent = Date.now() - startedAt;
+  const detail = attempts.map((a) => a.type + ' ' + a.err).join('；') || '预算不足，未发起尝试';
+  // 保留最后一条原始错误文案（如 'proxy connect timeout'），既有排障口径继续可检索。
+  const budgetErr = new Error('代理出口不可达（' + attempts.length + ' 次尝试 / ' + (spent / 1000).toFixed(1) + 's）：' + detail +
+    (lastErr && lastErr.message ? '；最后错误 ' + lastErr.message : ''));
+  budgetErr.attempts = attempts;
+  budgetErr.budgetMs = egressBudgetMs();
+  throw budgetErr;
 }
 
 // 出口 IP + 地理位置（时区/语言/经纬度），供"基于 IP"指纹使用。稳定、不依赖再起浏览器。
@@ -335,4 +375,4 @@ async function resolveProxyType(proxy) {
   return preferred; // 都连不通则沿用用户所选
 }
 
-module.exports = { checkProxy, checkProxyGeo, getEgressIp, getProxyEgressGeo, resolveProxyType, waitForConnect, socksProxyInfo };
+module.exports = { checkProxy, checkProxyGeo, getEgressIp, getProxyEgressGeo, resolveProxyType, waitForConnect, socksProxyInfo, egressBudgetMs };
