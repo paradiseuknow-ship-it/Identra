@@ -52,6 +52,152 @@ function parseSocks5Hop() {
 }
 const GLOBAL_SOCKS5_HOP = parseSocks5Hop();
 
+// ---------------- C230：启动方式（自建进程 + CDP 接管） ----------------
+// 实证背景（C229 对照，同一出口 IP、同一 socks5 上游、同一目标站 dashboard.sendowl.com）：
+//   ① 裸 chrome.exe（零自动化、零 CDP）        → 直接放行（注册页正常显示）
+//   ② 自建进程 --remote-debugging-port + 接管  → 30s 内放行，navigator.webdriver=false
+//   ③ chromium.launchPersistentContext（零注入）→ 60~75s 仍停在「正在进行安全验证」
+//   ④ ③ + ignoreDefaultArgs:['--enable-automation'] → 仍卡，且 webdriver 仍为 true
+//   ⑤ ③ + 事后 Emulation.setAutomationOverride(false) → 仍卡，webdriver 仍为 true
+// ⇒ 结论：Cloudflare 抓的是 Playwright 启动器本身（它施加的 automation override /
+//   启动参数组合），不是出口 IP、不是我们的指纹注入。指纹注入在 ② 下照常生效且挑战通过。
+// ⇒ 处置：默认改为「自己 spawn Chrome → 等 CDP 端点 → connectOverCDP」，Playwright 仍负责
+//   后续一切编排（注入/观察/截图/CDP 会话），只是不再是它拉起浏览器。
+//   排障逃生阀：FPB_LAUNCH_MODE=pw 回到旧的 launchPersistentContext 路径（行为与 C229 前一致）。
+function resolveLaunchMode(raw) {
+  const v = String(raw === undefined ? (process.env.FPB_LAUNCH_MODE || '') : raw).trim().toLowerCase();
+  if (v === 'pw' || v === 'playwright' || v === 'legacy') return 'pw';
+  return 'attach';
+}
+
+// 纯函数：attach 模式的启动参数（供守护测试直接断言，不启动浏览器）。
+// 必须保证：① 不出现 Playwright 的自动化参数；② 带 user-data-dir / remote-debugging-port；
+// ③ 代理以 --proxy-server 传入（带认证的 socks5/http 已在上游被本地 shim 改写为无认证）。
+function buildAttachArgs(userDataDir, launchOpts, port) {
+  const opts = launchOpts || {};
+  const args = [
+    '--user-data-dir=' + userDataDir,
+    '--remote-debugging-port=' + port,
+    '--remote-allow-origins=http://127.0.0.1:' + port,
+    '--no-first-run',
+    '--no-default-browser-check',
+  ];
+  if (opts.headless) args.push('--headless=new');
+  if (opts.proxy && opts.proxy.server) args.push('--proxy-server=' + String(opts.proxy.server));
+  return args.concat(Array.isArray(opts.args) ? opts.args : []);
+}
+
+function pickFreePort() {
+  return new Promise((resolve, reject) => {
+    const srv = require('net').createServer();
+    srv.once('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const p = srv.address().port;
+      srv.close(() => resolve(p));
+    });
+  });
+}
+
+// 等 CDP HTTP 端点就绪（/json/version 200）。失败一律抛错交上层回退旧路径，
+// 绝不「假装启动成功」——那样用户会看到一个空窗口却拿不到任何解释。
+async function waitCdpEndpoint(port, timeoutMs) {
+  const deadline = Date.now() + (timeoutMs || 20000);
+  while (Date.now() < deadline) {
+    const ok = await new Promise((resolve) => {
+      const req = http.get({ host: '127.0.0.1', port, path: '/json/version', timeout: 800 }, (r) => {
+        r.resume();
+        resolve(r.statusCode === 200);
+      });
+      req.on('error', () => resolve(false));
+      req.on('timeout', () => { req.destroy(); resolve(false); });
+    });
+    if (ok) return true;
+    await new Promise((r) => setTimeout(r, 200));
+  }
+  return false;
+}
+
+// 自建 Chrome 进程并用 CDP 接管。返回 { context, browser, child, port }。
+async function launchAttachedChrome(userDataDir, launchOpts, options) {
+  const o = options || {};
+  const exe = launchOpts.executablePath
+    || (fs.existsSync(SYSTEM_CHROME) ? SYSTEM_CHROME : null);
+  if (!exe || !fs.existsSync(exe)) throw new Error('找不到可用 Chrome 可执行文件');
+  // C220：外部显式要求了 CDP 端口就沿用（外部脚本要接管同一个端口）；否则临时分配。
+  const port = normalizeCdpPort(o.port) || await pickFreePort();
+  const args = buildAttachArgs(userDataDir, launchOpts, port);
+  const child = require('child_process').execFile(exe, args, () => {});
+  const ready = await waitCdpEndpoint(port, Number(process.env.FPB_ATTACH_WAIT_MS) || 20000);
+  if (!ready) {
+    try { child.kill(); } catch (e) {}
+    throw new Error('CDP 端点 ' + port + ' 在限定时间内未就绪');
+  }
+  const browser = await chromium.connectOverCDP('http://127.0.0.1:' + port);
+  const context = browser.contexts()[0] || await browser.newContext();
+  // Chrome 自建的起始页是 chrome://newtab（evaluate 被浏览器禁止）⇒ 先落到 about:blank，
+  // 与旧 Playwright 启动的初始页一致，让后续「真实分辨率探测 / 注入回读」在可求值页面上进行。
+  try {
+    const first = context.pages()[0];
+    if (first) await first.goto('about:blank', { timeout: 5000 });
+  } catch (e) {}
+  return { context, browser, child, port, exe };
+}
+
+// attach 模式没有 launch option 可托：时区/地理/视口覆写必须自己下 CDP。
+// 纪律同 C10——不 detach，emulation override 随 DevTools session 存活。
+async function applyAttachPageOverrides(page, fp, launchOpts) {
+  const opts = launchOpts || {};
+  try {
+    const c = await page.context().newCDPSession(page);
+    if (fp && fp.timezone) {
+      await c.send('Emulation.setTimezoneOverride', { timezoneId: fp.timezone }).catch(() => {});
+    }
+    if (opts.geolocation && typeof opts.geolocation.latitude === 'number') {
+      await c.send('Emulation.setGeolocationOverride', {
+        latitude: opts.geolocation.latitude,
+        longitude: opts.geolocation.longitude,
+        accuracy: opts.geolocation.accuracy || 100,
+      }).catch(() => {});
+    }
+    if (opts.headless && opts.viewport && opts.viewport.width) {
+      await c.send('Emulation.setDeviceMetricsOverride', {
+        width: opts.viewport.width,
+        height: opts.viewport.height,
+        deviceScaleFactor: opts.deviceScaleFactor || 1,
+        mobile: false,
+      }).catch(() => {});
+    }
+  } catch (e) {}
+}
+
+// ---------------- C230b：硬件维度必须对齐本机真实值 ----------------
+// 实证（C230 接管模式跑 777 → dashboard.sendowl.com）：主线程回读 hardwareConcurrency=14、
+// deviceMemory=8（我们的注入），而同一页里的 Worker 回读 20 与 32（真实值）——
+// addInitScript 进不了 Worker，两套硬件同页可读，比「少一个可变维度」危险得多；
+// 零注入的干净 Chrome 在完全相同的出口上能直接放行，第一处被我们「造」出来的矛盾就是它。
+// 取值方式：注入尚未安装时读主线程原生值（Worker 看到的就是这两个值），
+// 所以调用点必须在 addInitScript 之前。失败只记日志、不改语义（保持启动可用）。
+async function alignHardwareToNative(fp, page, log) {
+  try {
+    const native = await page.evaluate(() => ({
+      hc: Number(navigator.hardwareConcurrency) || 0,
+      dm: Number(navigator.deviceMemory) || 0,
+    }));
+    if (native.hc > 0 && native.hc !== fp.hardwareConcurrency) {
+      (log || console.log)('[hw] hardwareConcurrency 对齐本机真实值: ' + fp.hardwareConcurrency + ' -> ' + native.hc + '（Worker 层绕过注入，两套值一眼看穿）');
+      fp.hardwareConcurrency = native.hc;
+    }
+    if (native.dm > 0 && native.dm !== fp.deviceMemory) {
+      (log || console.log)('[hw] deviceMemory 对齐本机真实值: ' + fp.deviceMemory + ' -> ' + native.dm);
+      fp.deviceMemory = native.dm;
+    }
+    return native;
+  } catch (e) {
+    return null;
+  }
+}
+
+
 // 启动时异步确认默认 hop 端口是否真的是无认证 SOCKS5，仅用于日志/提示
 async function checkHopPortAvailable() {
   if (process.env.SOCKS5_HOP || process.env.socks5_hop) return true; // 用户已显式设置，信任即可
@@ -1450,11 +1596,43 @@ async function _launchProfile(profile, proxies, opts) {
       : undefined,
     permissions: geo && geo.mode !== 'block' ? ['geolocation'] : [],
   });
-  const context = await chromium.launchPersistentContext(userDataDir, launchOpts);
+  // C230：默认「自建进程 + CDP 接管」（原因见 launchAttachedChrome 上方注释）；
+  // 接管失败自动回退旧路径并留下明确日志——宁可退回旧行为，也不能让用户点了启动没窗口。
+  const launchMode = resolveLaunchMode();
+  let context = null;
+  let attachChild = null;
+  let attachPort = null;
+  if (launchMode === 'attach') {
+    try {
+      const at = await launchAttachedChrome(userDataDir, launchOpts, { port: opts && opts.remoteDebuggingPort });
+      context = at.context;
+      attachChild = at.child;
+      attachPort = at.port;
+      console.log('[launch] CDP 接管模式启动成功: exe=' + path.basename(at.exe) + ' cdp=' + at.port);
+    } catch (e) {
+      console.warn('[launch] CDP 接管启动失败，回退 Playwright 启动: ' + String((e && e.message) || e).slice(0, 200));
+      context = null;
+    }
+  }
+  if (!context) context = await chromium.launchPersistentContext(userDataDir, launchOpts);
 
   // 持久化上下文可能自动恢复上次页面
   let page = context.pages()[0];
   if (!page) page = await newTrackedPage(context);
+
+  // C230b：硬件维度对齐本机真实值 —— 必须在 addInitScript 之前读原生（之后再读就是自己的注入值）。
+  await alignHardwareToNative(fp, page);
+
+  // C230：接管模式下 launch option 不再生效 ⇒ 时区/地理/无头视口必须自己下 CDP，
+  // 否则会出现「指纹声明 Europe/Paris，Date/Intl 却报 Asia/Shanghai」这种更硬的不一致。
+  if (attachPort) {
+    try {
+      if (Array.isArray(launchOpts.permissions) && launchOpts.permissions.length) {
+        await context.grantPermissions(launchOpts.permissions).catch(() => {});
+      }
+    } catch (e) {}
+    await applyAttachPageOverrides(page, fp, launchOpts);
+  }
 
   // 真实分辨率探测（仅 headful + 真实模式）：窗口已最大化，读取显示器真实尺寸回填 fp.screen，
   // 使注入的 screen / outerWidth / devicePixelRatio 与真实窗口完全一致，规避伪造破绽。
@@ -1523,6 +1701,8 @@ async function _launchProfile(profile, proxies, opts) {
   context.on('page', (p) => {
     setupRoutes(p, behavior);
     applyClientHints(p, fp);
+    // C230：新页面同样需要接管模式的 CDP 覆写（时区/地理/无头视口按页生效，不是 context 级）
+    if (attachPort) applyAttachPageOverrides(p, fp, launchOpts).catch(() => {});
     // 多页/标签页追踪：弹窗新页面自动加入 session.pages 并成为当前激活页（getPage 返回它）
     const s = sessions.get(profile.id);
     if (s && Array.isArray(s.pages)) {
@@ -1711,7 +1891,7 @@ ${warnItems.length
   }
 
   // 获取 Chrome 主进程 PID（用于关闭时强杀残留进程树）
-  let chromePid = null;
+  let chromePid = (attachChild && attachChild.pid) ? attachChild.pid : null; // C230：接管模式下 PID 是我们自己 spawn 的，无需反查
   try {
     // 方式1：Playwright 私有 API（launch 返回 Browser 时有效）
     const browser = context._browser || (context._browserContext && context._browserContext._browser);
@@ -1730,7 +1910,7 @@ ${warnItems.length
     } catch (e) {}
   }
 
-  const session = { context, page, fp, proxy: proxy || null, proxySourceSig, profileId: profile.id, startedAt: Date.now(), shimServers, chromePid, pages: [page], activePageIndex: 0, behavior: behavior || {}, cdpPort: normalizeCdpPort(opts && opts.remoteDebuggingPort) || null };
+  const session = { context, page, fp, proxy: proxy || null, proxySourceSig, profileId: profile.id, startedAt: Date.now(), shimServers, chromePid, pages: [page], activePageIndex: 0, behavior: behavior || {}, cdpPort: attachPort || (normalizeCdpPort(opts && opts.remoteDebuggingPort) || null) };
   sessions.set(profile.id, session);
 
   // C184 下半段：会话已建立，CDP 回读真实引擎版本做兜底（fire-and-forget，不阻塞启动；
@@ -2158,6 +2338,8 @@ module.exports = {
   cleanupOrphanedChromium, startZombieKiller, setupRoutes, isVerificationHost,
   // C182：暴露启动参数构造器，供守护测试断言「阈值模式不得生成 Blink 关图开关」
   buildArgs,
+  // C230：启动方式（默认 CDP 接管）+ 其参数构造器，供守护测试断言「不带 Playwright 自动化参数」
+  resolveLaunchMode, buildAttachArgs,
   humanMove, humanClick, humanType, humanScroll,
   getChromeVersion, captureNativeUaBrands, applyHeadlessBrandContract,
   getPages, switchToPage, openPage, closePage, acceptDialog, dismissDialog,
