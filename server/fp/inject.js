@@ -250,6 +250,18 @@ function buildInjectionScript(fp) {
       Object.defineProperty(uaDataObj, 'brands', { get: () => brands.slice() });
       Object.defineProperty(uaDataObj, 'mobile', { get: () => false });
       Object.defineProperty(uaDataObj, 'platform', { get: () => osPlatform });
+      // C229：必须有自己的 toJSON。原生 NavigatorUAData.prototype.toJSON 读的是内部槽
+      // （internal slots），我们的替身对象没有那些槽 ⇒ 调用即抛 TypeError: Illegal invocation。
+      // 实测（真实环境 666 / Chrome 158）：
+      //   navigator.userAgentData.toJSON() → THROW:Illegal invocation
+      // 而干净 Chrome 恒返回 {brands, mobile, platform}。反自动化脚本只要在 try 里调一次
+      // 就能拿到「原生方法被替身顶掉」的铁证 —— 比任何数值偏差都直白。
+      // 原生 toJSON 的返回形状固定为这三个键（不含 high-entropy 项），此处严格对齐。
+      // 注意：本文件整段是模板字符串，注释里不得出现反引号（会截断模板）。
+      uaDataObj.toJSON = function toJSON() {
+        return { brands: brands.slice(), mobile: false, platform: osPlatform };
+      };
+      whiten(uaDataObj.toJSON, 'toJSON');
       whitenGetter(uaDataObj, 'brands');
       whitenGetter(uaDataObj, 'mobile');
       whitenGetter(uaDataObj, 'platform');
@@ -456,11 +468,29 @@ function buildInjectionScript(fp) {
   } catch(e){}
   try {
     Object.defineProperty(window, 'devicePixelRatio', { get: () => FP.screen.pixelRatio, configurable: true });
-    // STEP 19 修复：outer 必须 >= inner（真实浏览器外框恒包含内容区；fullscreen/F11 下相等）。
-    // 此前 outerHeight=availHeight 会在 headless 大视口下出现 outerHeight < innerHeight 的
-    // 物理上不可能状态（实证：1040 < 1080），是 CreepJS headless 判分的强信号。
-    Object.defineProperty(window, 'outerWidth', { get: () => Math.max(FP.screen.availWidth, window.innerWidth | 0), configurable: true });
-    Object.defineProperty(window, 'outerHeight', { get: () => Math.max(FP.screen.availHeight, window.innerHeight | 0), configurable: true });
+    // 外框尺寸：保持「outer 恒 ≥ inner」这条物理不变量，但**必须尊重真实窗口比例**。
+    // C229 修复（实证：环境 666 / 真实分辨率模式）：
+    //   旧实现 outerWidth = max(screen.availWidth, innerWidth) ⇒ outer=3206、inner=1576，
+    //   差值 1630px 全被当成「窗口边框/工具栏」，任何真实桌面都不可能。
+    //   根因是 browserManager 的 useRealScreen 分支已把 fp.screen 覆盖成显示器真实分辨率，
+    //   而这里还按「虚拟屏幕」推算外框，两者叠加产出物理不可能的几何。
+    // 修正：以「原生 outer-inner 差」作为边框量（headful 下这就是真实工具栏高度）；
+    //   原生差不可得（headless：outer 恒等于 inner）时才用一个真实量级回退，
+    //   且**绝不**再回退到整屏宽度/高度。
+    const nativeInnerW = window.innerWidth | 0;
+    const nativeInnerH = window.innerHeight | 0;
+    const NATIVE_DW = Math.max(0, (window.outerWidth | 0) - nativeInnerW);
+    const NATIVE_DH = Math.max(0, (window.outerHeight | 0) - nativeInnerH);
+    const FALLBACK_DW = 16;   // 左右边框合计（真实 Windows 窗口实测约 16px）
+    const FALLBACK_DH = 88;   // 标题栏 + 工具栏 + 地址栏（真实 Chrome 实测 85~95px）
+    Object.defineProperty(window, 'outerWidth', {
+      get: () => (window.innerWidth | 0) + (NATIVE_DW || FALLBACK_DW),
+      configurable: true,
+    });
+    Object.defineProperty(window, 'outerHeight', {
+      get: () => (window.innerHeight | 0) + (NATIVE_DH || FALLBACK_DH),
+      configurable: true,
+    });
     // STEP 23：window 尺寸类原生描述符就在实例上（own），位置已对齐，洗白 getter 即可。
     whitenGetter(window, 'devicePixelRatio');
     whitenGetter(window, 'outerWidth');
