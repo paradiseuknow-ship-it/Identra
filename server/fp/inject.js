@@ -701,9 +701,84 @@ function buildInjectionScript(fp) {
   } catch(e){}
 
   // ---- WebGPU 伪装 ----
+  // C232：profile 里 webgpu 字段的语义是「webgl | real | disable」，但此前只有 disable
+  // 有实现，webgl / real 都是空操作 —— 声明了却什么都不做，等于默认漏真卡。
+  // 实测（888 环境、secure context、requestAdapter 一次）：WebGL 报
+  //   Google Inc. (Intel) / Intel(R) Iris(TM) Plus Graphics
+  // 而 WebGPU 报 nvidia|blackwell（本机真卡 RTX 5060 Ti）——同一页面两个 GPU API
+  // 报两块卡，是一行代码就能判死的矛盾，也比任何 WebGL 噪声更硬。
+  //
+  // 实现必须保住原生形状（原生实测）：
+  //   · GPUAdapterInfo 的 vendor/architecture/device/description 是**原型 getter**
+  //     （enumerable:true, configurable:true），实例自身 own props 为空 []；
+  //   · adapter.info 每次返回同一个 GPUAdapterInfo 实例，constructor.name = GPUAdapterInfo。
+  // 因此只改原型 getter + 用 Symbol 在实例上打标（Symbol 不进 getOwnPropertyNames），
+  // 绝不往实例挂字符串属性，也不包 requestAdapter（保留原生 toString）。
   try {
     if (FP.webgpu === 'disable' && navigator.gpu) {
       delete navigator.gpu;
+    } else if (FP.webgpu === 'webgl' && navigator.gpu && FP.webgl && FP.webgl.renderer) {
+      const deriveAdapterInfo = (renderer) => {
+        const s = String(renderer || '');
+        const mk = (vendor, architecture) => ({ vendor, architecture, device: '', description: '' });
+        if (/NVIDIA/i.test(s)) {
+          if (/RTX\s*50\d0/i.test(s)) return mk('nvidia', 'blackwell');
+          if (/RTX\s*40\d0/i.test(s)) return mk('nvidia', 'ada');
+          if (/RTX\s*30\d0/i.test(s)) return mk('nvidia', 'ampere');
+          if (/RTX\s*20\d0|GTX\s*16\d0/i.test(s)) return mk('nvidia', 'turing');
+          if (/GTX\s*10\d0/i.test(s)) return mk('nvidia', 'pascal');
+          return mk('nvidia', '');
+        }
+        if (/Intel/i.test(s)) {
+          if (/Arc/i.test(s)) return mk('intel', 'xe-hpg');
+          if (/Iris\(TM\)\s*Xe|Iris\s*Xe/i.test(s)) return mk('intel', 'gen-12lp');
+          if (/Iris/i.test(s)) return mk('intel', 'gen-11');
+          if (/UHD|HD Graphics/i.test(s)) return mk('intel', 'gen-9');
+          return mk('intel', '');
+        }
+        if (/AMD|Radeon/i.test(s)) {
+          if (/RX\s*7\d{3}/i.test(s)) return mk('amd', 'rdna-3');
+          if (/RX\s*6\d{3}/i.test(s)) return mk('amd', 'rdna-2');
+          if (/RX\s*5\d{3}/i.test(s)) return mk('amd', 'rdna-1');
+          return mk('amd', '');
+        }
+        if (/Apple/i.test(s)) return mk('apple', '');
+        return mk('', '');
+      };
+
+      const gpuInfo = deriveAdapterInfo(FP.webgl.renderer);
+      const GTag = (typeof Symbol === 'function') ? Symbol('gpuinfo') : '__gpuinfo';
+      const InfoProto = window.GPUAdapterInfo ? GPUAdapterInfo.prototype : null;
+      if (InfoProto && gpuInfo.vendor) {
+        ['vendor', 'architecture', 'device', 'description'].forEach((k) => {
+          const d = Object.getOwnPropertyDescriptor(InfoProto, k);
+          if (!d || typeof d.get !== 'function') return;
+          Object.defineProperty(InfoProto, k, {
+            configurable: true,
+            enumerable: d.enumerable,
+            get: function () {
+              const t = this ? this[GTag] : null;
+              if (t && typeof t[k] === 'string' && t[k]) return t[k];
+              return d.get.call(this);
+            },
+          });
+          whitenGetter(InfoProto, k);
+        });
+        const AdapterProto = window.GPUAdapter ? GPUAdapter.prototype : null;
+        const dInfo = AdapterProto ? Object.getOwnPropertyDescriptor(AdapterProto, 'info') : null;
+        if (dInfo && typeof dInfo.get === 'function') {
+          Object.defineProperty(AdapterProto, 'info', {
+            configurable: true,
+            enumerable: dInfo.enumerable,
+            get: function () {
+              const v = dInfo.get.call(this);
+              if (v) { try { Object.defineProperty(v, GTag, { value: gpuInfo, configurable: true }); } catch (e) {} }
+              return v;
+            },
+          });
+          whitenGetter(AdapterProto, 'info');
+        }
+      }
     }
   } catch(e){}
 
