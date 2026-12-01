@@ -76,7 +76,9 @@ function buildInjectionScript(fp) {
   const nativeFnToString = Function.prototype.toString;
   function markHook(fn, nativeName){
     if (!fn || typeof fn !== 'function') return;
-    const name = nativeName || fn.name || '';
+    // C231：显式传空串表示「原生是匿名函数」（原生 chrome.csi / chrome.loadTimes 的
+    // toString 就是 'function () { [native code] }'），不能被 fn.name 兜回具名。
+    const name = (nativeName !== undefined) ? String(nativeName) : (fn.name || '');
     HOOKED_FN.set(fn, name);
     const shared = sharedHookTable();
     if (shared && shared !== HOOKED_FN) shared.set(fn, name);
@@ -177,16 +179,20 @@ function buildInjectionScript(fp) {
     // Object.getOwnPropertyDescriptor(Navigator.prototype, 'webdriver') 变为 undefined，
     // 与真实浏览器不一致，被 creepjs / fingerprintjs 等高级检测识破（"原型链说谎"权重极低，直接高强度验证）。
     // 正确做法：直接在 Navigator.prototype 上以 getter 返回 false，保持原型描述符存在，与真实 Chrome 完全一致。
+    // C231：enumerable 必须与原生一致（实测原生 Chrome 158 = ecg--，即 enumerable:true）；
+    // 此前写死 false，用 getOwnPropertyDescriptor(Navigator.prototype,'webdriver').enumerable
+    // 一行就能判成注入。这里沿用原生既有 flags，不自己发明。
     try {
       if (typeof Navigator !== 'undefined') {
+        const prevWd = Object.getOwnPropertyDescriptor(Navigator.prototype, 'webdriver');
         Object.defineProperty(Navigator.prototype, 'webdriver', {
           get: () => false,
           configurable: true,
-          enumerable: false,
+          enumerable: prevWd ? !!prevWd.enumerable : true,
         });
-        // 把 getter 的 toString 洗白为 native code，避免 "() => false" 暴露非原生实现。
-        const wdDesc = Object.getOwnPropertyDescriptor(Navigator.prototype, 'webdriver');
-        if (wdDesc && typeof wdDesc.get === 'function') whiten(wdDesc.get);
+        // 把 getter 的 toString 洗白为原生格式「function get webdriver() {...}」；
+        // C231：此前用 whiten() 取 fn.name（箭头函数无名）→ 得到 'function get()'，与原生不同。
+        whitenGetter(Navigator.prototype, 'webdriver');
       }
     } catch (e) {}
     // Phase 16-B C6（maxTouchPoints-identity）：maxTouchPoints 为 NATIVE_OWNED 时
@@ -290,6 +296,7 @@ function buildInjectionScript(fp) {
           model: '',
           uaFullVersion: (FP._uaHev && FP._uaHev.uaFullVersion) || uaVer,
           fullVersionList: fullVersionList.slice(),
+          wow64: false,
         };
         // C198：native 提示表含 platformVersion + uaFullVersion + fullVersionList（全量 native 优先）
         let nativeHev = null;
@@ -313,7 +320,17 @@ function buildInjectionScript(fp) {
               base.uaFullVersion = nv.uaFullVersion;
             }
           } catch (e) {}
-          return base;
+          // C231：原生只回「低熵三项 + 请求的那几项」，键序为字母序（实测原生
+          // keys = architecture,bitness,brands,fullVersionList,mobile,model,platform,
+          // platformVersion,uaFullVersion,wow64）。此前把整张表无条件全给，既不筛也不排序，
+          // 只请求 architecture 一项再比对 Object.keys 就能看出差异。
+          const LOW = ['brands', 'mobile', 'platform'];
+          const asked = Array.isArray(hints) ? hints.map(String) : [];
+          const want = {};
+          for (const k of LOW.concat(asked)) want[k] = true;
+          const out = {};
+          for (const k of Object.keys(base).sort()) if (want[k]) out[k] = base[k];
+          return out;
         });
       };
       whiten(uaDataObj.getHighEntropyValues, 'getHighEntropyValues');
@@ -329,102 +346,120 @@ function buildInjectionScript(fp) {
   // 属性，主动添加非原生属性本身就是可嗅探痕迹（fp 数据模型字段保留，见上方 navigator 块注释）。
 
   // ---- 伪装 plugins / mimeTypes（二者必须一致，否则被识别为自动化） ----
+  // C231：按原生 Chrome 158 实测形状整体重建。此前实现在本地 A/B（零注入 vs 完整注入，
+  // 同一台机器同一页）里被一行判死的有 7 处：
+  //   ① 索引属性 enumerable 必须是 true（原生 Object.keys(plugins) = 0,1,2,3,4；我们给的是空）
+  //   ② length / item / namedItem / refresh 在**原型**上，实例 ownNames 里不该出现
+  //   ③ item 的 toString 直接泄源码（箭头函数体原样可见）
+  //   ④ Plugin 没有 mimeTypes 属性（原生 undefined），我们多加了一个
+  //   ⑤ Plugin 实例 ownNames 应为 0,1,application/pdf,text/pdf（具名属性是 mime 类型，无 length）
+  //   ⑥ plugins[i][j] 与 navigator.mimeTypes[j] 是**不同实例**；enabledPlugin 指向**所属**插件
+  //   ⑦ MimeType 实例 ownNames 为空（取值全走原型 getter）
+  // 做法：实例只放「索引 + 具名」属性，数据塞 WeakMap（对外不可见），
+  // 取值与操作全部挂到原生原型上并按原生 flags 重定义 + 洗白 toString。
   try {
-    const ITER = (typeof Symbol !== 'undefined' && Symbol.iterator) ? Symbol.iterator : '__iter';
-    // STEP 23（关键修复）：插件清单现代化——此前是 Chrome ~90 时代的三个老插件
-    // （Chrome PDF Plugin / Chrome PDF Viewer / Native Client），真实 Chrome 151 报告
-    // 五个 PDF Viewer 系列插件。过时清单正是 Pixelscan「多浏览器特征签名 Chrome-22-28」
-    // 古老特征的头号嫌疑源（对照组实证：原生为 5 插件清单）。
-    // STEP 19 证据归因审计（B 类修复）：原生 Chrome 151 每个 PDF 插件 length=2
-    // （application/pdf + text/pdf），navigator.mimeTypes 仅 2 条**共享实例**
-    // （enabledPlugin 均指首个插件 'PDF Viewer'）。此前每插件独立 1 个 mimeType →
-    // navigator.mimeTypes.length=5，与原生 2 不符（3 模式对照实测）。
+    const PAProto = (window.PluginArray && window.PluginArray.prototype) || null;
+    const PLProto = (window.Plugin && window.Plugin.prototype) || null;
+    const MAProto = (window.MimeTypeArray && window.MimeTypeArray.prototype) || null;
+    const MTProto = (window.MimeType && window.MimeType.prototype) || null;
+    const DATA = new WeakMap();
+    const DEFAULT_DESC = 'Portable Document Format';
     const MIME_DEFS = [
-      { type: 'application/pdf', description: 'Portable Document Format', suffixes: 'pdf' },
-      { type: 'text/pdf', description: 'Portable Document Format', suffixes: 'pdf' },
+      { type: 'application/pdf', description: DEFAULT_DESC, suffixes: 'pdf' },
+      { type: 'text/pdf', description: DEFAULT_DESC, suffixes: 'pdf' },
     ];
     const PLUGIN_NAMES = ['PDF Viewer', 'Chrome PDF Viewer', 'Chromium PDF Viewer', 'Microsoft Edge PDF Viewer', 'WebKit built-in PDF'];
-    const PLUGINS = PLUGIN_NAMES.map((name) => ({
-      name, description: 'Portable Document Format', filename: 'internal-pdf-viewer',
-      mimeTypes: MIME_DEFS,
-    }));
-    const PluginCtor = window.Plugin;
-    const MimeTypeCtor = window.MimeType;
-    const PluginArrayCtor = window.PluginArray;
-    const MimeTypeArrayCtor = window.MimeTypeArray;
 
-    // STEP 19 审计（B 类）：同 type 的 MimeType 必须是**共享实例**（原生 Chrome 实证
-    // plugins[i].mimeTypes[0] === navigator.mimeTypes[0] 对所有 PDF 插件成立）。
-    const sharedMime = {};
-    function makeMimeType(m, owner) {
-      if (sharedMime[m.type]) return sharedMime[m.type];
-      const mt = MimeTypeCtor ? Object.create(MimeTypeCtor.prototype) : {};
-      Object.defineProperties(mt, {
-        type: { value: m.type },
-        description: { value: m.description || '' },
-        suffixes: { value: m.suffixes || '' },
-        enabledPlugin: { value: owner, configurable: true },
-      });
-      sharedMime[m.type] = mt;
-      return mt;
+    const nativeEnumerable = (proto, key) => {
+      try {
+        const d = proto && Object.getOwnPropertyDescriptor(proto, key);
+        if (d) return !!d.enumerable;
+      } catch (e) {}
+      return true;
+    };
+    // 方法：W3C 操作在原型上且可写可枚举（实测 PluginArray.prototype.item = 数据属性）
+    const defOp = (proto, key, fn) => {
+      if (!proto) return;
+      Object.defineProperty(proto, key, { value: fn, writable: true, enumerable: nativeEnumerable(proto, key), configurable: true });
+      markHook(fn, key);
+    };
+    const defGet = (proto, key, getter) => {
+      if (!proto) return;
+      Object.defineProperty(proto, key, { get: getter, enumerable: nativeEnumerable(proto, key), configurable: true });
+      whitenGetter(proto, key);
+    };
+    // 原生实测：索引属性 ec-v-（可枚举、可配置、值、不可写）；具名属性 -c-v-（不可枚举）
+    const setIndexed = (obj, i, v) => Object.defineProperty(obj, String(i), { value: v, enumerable: true, configurable: true, writable: false });
+    const setNamed = (obj, k, v) => Object.defineProperty(obj, k, { value: v, enumerable: false, configurable: true, writable: false });
+    const dataOf = (obj) => DATA.get(obj) || null;
+
+    function makeMime(def, owner) {
+      const inst = MTProto ? Object.create(MTProto) : {};
+      DATA.set(inst, { type: def.type, description: def.description || '', suffixes: def.suffixes || '', enabledPlugin: owner || null });
+      return inst;
+    }
+    function makePlugin(name) {
+      const inst = PLProto ? Object.create(PLProto) : {};
+      const mimes = MIME_DEFS.map((m) => makeMime(m, inst));
+      DATA.set(inst, { name: name, description: DEFAULT_DESC, filename: 'internal-pdf-viewer', items: mimes, len: mimes.length });
+      mimes.forEach((mt, j) => setIndexed(inst, j, mt));            // Plugin[0]/Plugin[1]
+      mimes.forEach((mt) => setNamed(inst, dataOf(mt).type, mt));    // 具名：application/pdf、text/pdf
+      return inst;
     }
 
-    function makePlugin(p) {
-      const inst = PluginCtor ? Object.create(PluginCtor.prototype) : {};
-      const mts = p.mimeTypes.map((m) => makeMimeType(m, inst));
-      const mtArr = MimeTypeArrayCtor ? Object.create(MimeTypeArrayCtor.prototype) : {};
-      Object.defineProperties(mtArr, {
-        length: { value: mts.length },
-        item: { value: (i) => mtArr[i] || null },
-        namedItem: { value: (n) => mts.find((x) => x.type === n) || null },
-        [ITER]: { value: function*() { for (const x of mts) yield x; } },
-      });
-      Object.defineProperties(inst, {
-        name: { value: p.name },
-        description: { value: p.description || '' },
-        filename: { value: p.filename || '' },
-        length: { value: mts.length },
-        item: { value: (i) => mts[i] || null },
-        namedItem: { value: (n) => mts.find((x) => x.type === n) || null },
-        mimeTypes: { value: mtArr, configurable: true },
-        [ITER]: { value: function*() { for (const x of mts) yield x; } },
-      });
-      mts.forEach((mt, j) => { try { Object.defineProperty(mtArr, j, { value: mt, enumerable: false, configurable: true }); } catch (e) {} }); // 支持 navigator.plugins[i].mimeTypes[j] 方括号访问（不可枚举，对齐真实 PluginArray）
-      return { inst, mts };
-    }
+    const built = PLUGIN_NAMES.map(makePlugin);
+    const pa = PAProto ? Object.create(PAProto) : {};
+    DATA.set(pa, { items: built, len: built.length });
+    built.forEach((p, i) => { setIndexed(pa, i, p); setNamed(pa, dataOf(p).name, p); });
 
-    const built = PLUGINS.map(makePlugin);
-    const allMimeTypes = [];
-    // STEP 19 审计（B 类）：enabledPlugin 只归首个遭遇该 mimeType 的插件（原生指 'PDF Viewer'）；
-    // allMimeTypes 共享实例去重 → navigator.mimeTypes.length = 2 与原生一致。
-    const epAssigned = new Set();
-    built.forEach(({ inst, mts }) => mts.forEach((mt) => {
-      try { if (!epAssigned.has(mt)) { Object.defineProperty(mt, 'enabledPlugin', { value: inst, configurable: true }); epAssigned.add(mt); } } catch (e) {}
-      if (!allMimeTypes.includes(mt)) allMimeTypes.push(mt);
-    }));
+    // navigator.mimeTypes 是**独立实例**（原生实测 plugins[0][0] !== mimeTypes[0]），
+    // enabledPlugin 指向 plugins[0]（原生实证：mimeTypes[0]/[1] 的 enabledPlugin 都是 'PDF Viewer'）。
+    const topMimes = MIME_DEFS.map((d) => makeMime(d, built[0]));
+    const ma = MAProto ? Object.create(MAProto) : {};
+    DATA.set(ma, { items: topMimes, len: topMimes.length });
+    topMimes.forEach((mt, i) => { setIndexed(ma, i, mt); setNamed(ma, dataOf(mt).type, mt); });
 
-    const pa = PluginArrayCtor ? Object.create(PluginArrayCtor.prototype) : {};
-    Object.defineProperties(pa, {
-      length: { value: built.length },
-      item: { value: (i) => (built[i] ? built[i].inst : null) },
-      namedItem: { value: (n) => { const b = built.find((x) => x.inst.name === n); return b ? b.inst : null; } },
-      refresh: { value: function() {} },
-      [ITER]: { value: function*() { for (const b of built) yield b.inst; } },
+    // ---- 原型成员（实例上不再出现这些名字）----
+    defGet(PAProto, 'length', function () { const d = dataOf(this); return d ? d.len : 0; });
+    defOp(PAProto, 'item', function item(i) { const d = dataOf(this); return (d && d.items[i]) || null; });
+    defOp(PAProto, 'namedItem', function namedItem(n) {
+      const d = dataOf(this);
+      if (!d) return null;
+      for (let i = 0; i < d.items.length; i++) if (dataOf(d.items[i]) && dataOf(d.items[i]).name === n) return d.items[i];
+      return null;
     });
-    built.forEach((b, i) => { try { Object.defineProperty(pa, i, { value: b.inst, enumerable: false, configurable: true }); } catch (e) {} }); // 支持 navigator.plugins[i] 方括号访问（不可枚举）
+    defOp(PAProto, 'refresh', function refresh() {});
+
+    defGet(PLProto, 'name', function () { const d = dataOf(this); return d ? d.name : ''; });
+    defGet(PLProto, 'filename', function () { const d = dataOf(this); return d ? d.filename : ''; });
+    defGet(PLProto, 'description', function () { const d = dataOf(this); return d ? d.description : ''; });
+    defGet(PLProto, 'length', function () { const d = dataOf(this); return d ? d.len : 0; });
+    defOp(PLProto, 'item', function item(i) { const d = dataOf(this); return (d && d.items[i]) || null; });
+    defOp(PLProto, 'namedItem', function namedItem(n) {
+      const d = dataOf(this);
+      if (!d) return null;
+      for (let i = 0; i < d.items.length; i++) if (dataOf(d.items[i]) && dataOf(d.items[i]).type === n) return d.items[i];
+      return null;
+    });
+
+    defGet(MAProto, 'length', function () { const d = dataOf(this); return d ? d.len : 0; });
+    defOp(MAProto, 'item', function item(i) { const d = dataOf(this); return (d && d.items[i]) || null; });
+    defOp(MAProto, 'namedItem', function namedItem(n) {
+      const d = dataOf(this);
+      if (!d) return null;
+      for (let i = 0; i < d.items.length; i++) if (dataOf(d.items[i]) && dataOf(d.items[i]).type === n) return d.items[i];
+      return null;
+    });
+
+    defGet(MTProto, 'type', function () { const d = dataOf(this); return d ? d.type : ''; });
+    defGet(MTProto, 'suffixes', function () { const d = dataOf(this); return d ? d.suffixes : ''; });
+    defGet(MTProto, 'description', function () { const d = dataOf(this); return d ? d.description : ''; });
+    defGet(MTProto, 'enabledPlugin', function () { const d = dataOf(this); return d ? d.enabledPlugin : null; });
+
     const NPP = (typeof Navigator !== 'undefined') ? Navigator.prototype : navigator; // STEP 23：描述符迁原型（原生在原型上）
-    Object.defineProperty(NPP, 'plugins', { get: () => pa, configurable: true });
+    Object.defineProperty(NPP, 'plugins', { get: () => pa, configurable: true, enumerable: true });
     whitenGetter(NPP, 'plugins');
-
-    const ma = MimeTypeArrayCtor ? Object.create(MimeTypeArrayCtor.prototype) : {};
-    Object.defineProperties(ma, {
-      length: { value: allMimeTypes.length },
-      item: { value: (i) => allMimeTypes[i] || null },
-      namedItem: { value: (n) => allMimeTypes.find((x) => x.type === n) || null },
-      [ITER]: { value: function*() { for (const x of allMimeTypes) yield x; } },
-    });
-    allMimeTypes.forEach((mt, i) => { try { Object.defineProperty(ma, i, { value: mt, enumerable: false, configurable: true }); } catch (e) {} }); // 支持 navigator.mimeTypes[i] 方括号访问（不可枚举）
-    Object.defineProperty(NPP, 'mimeTypes', { get: () => ma, configurable: true });
+    Object.defineProperty(NPP, 'mimeTypes', { get: () => ma, configurable: true, enumerable: true });
     whitenGetter(NPP, 'mimeTypes');
   } catch(e){}
 
@@ -1044,6 +1079,11 @@ function buildInjectionScript(fp) {
   // fn.speech.getVoices toString 直接暴露注入源码）。
   try {
     whiten(window.chrome);
+    // C231：原生 chrome.csi / chrome.loadTimes 是**匿名**函数（原生 toString =
+    // 'function () { [native code] }'，本地 A/B 实测）。whiten() 按属性名把它们标成
+    // 'csi' / 'loadTimes'，反而比不洗白更容易被判死 —— 这里按原生形态改成匿名。
+    markHook(window.chrome && window.chrome.csi, '');
+    markHook(window.chrome && window.chrome.loadTimes, '');
     if (navigator.permissions && navigator.permissions.query) whiten(navigator.permissions.query, 'query');
     if (HTMLCanvasElement.prototype.toDataURL) whiten(HTMLCanvasElement.prototype.toDataURL, 'toDataURL');
     if (HTMLCanvasElement.prototype.toBlob) whiten(HTMLCanvasElement.prototype.toBlob, 'toBlob');

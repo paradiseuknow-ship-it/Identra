@@ -7,7 +7,9 @@
 //   S2 每个 plugin.length === 2 且 mime 类型恰为 [application/pdf, text/pdf]
 //   S3 navigator.mimeTypes.length === 2（原生形状；修复前为 5）
 //   S4 mimeTypes[i].enabledPlugin.name === 'PDF Viewer'（首个插件）
-//   S5 共享实例恒等：plugins[i].mimeTypes[j] === navigator.mimeTypes[j]（原生恒等）
+//   S5a plugins[i][j].enabledPlugin === plugins[i]（C231 原生实测：归属**所属**插件）
+//   S5b plugins[i][j] !== mimeTypes[j]（C231 原生实测：不是共享实例）
+//   S5c Plugin 无 mimeTypes 属性（C231 原生实测：'mimeTypes' in plugins[0] === false）
 //   S6 permissions.query 映射：Notification.permission='default' → state='prompt'
 //   S7 permissions.query 映射：'denied' → 'denied'
 //   S8 query 传入非法 descriptor 仍交还原生抛 TypeError
@@ -46,12 +48,25 @@ function assert(name, cond, detail) {
     const mimes = Array.from(navigator.mimeTypes).map((m) => ({
       type: m.type, plugin: m.enabledPlugin ? m.enabledPlugin.name : null,
     }));
-    const identity = plugins.map((p, i) =>
-      Array.from(navigator.plugins[i].mimeTypes).map((m, j) => m === navigator.mimeTypes[j]));
+    // C231：旧 S5 断言「plugins[i].mimeTypes[j] === mimeTypes[j]」在原生 Chrome 158 上
+    // **不成立** —— 原生 Plugin 根本没有 mimeTypes 属性（undefined），且 plugins[i][j]
+    // 与 mimeTypes[j] 是不同实例（_c231_plugshape 实测 p0.mime0IsMine0=false）。
+    // 该断言本身是错判据，换成原生实证的三条（更严，不是放宽）。
+    const pluginMimes = [];
+    for (let i = 0; i < navigator.plugins.length; i++) {
+      const pl = navigator.plugins[i];
+      const arr = Array.from(pl);
+      pluginMimes.push({
+        types: arr.map((m) => m.type),
+        ownerOk: arr.length > 0 && arr.every((m) => m.enabledPlugin === pl),
+        distinctFromTop: arr.every((m, j) => m !== navigator.mimeTypes[j]),
+      });
+    }
+    const hasMimeTypesProp = 'mimeTypes' in navigator.plugins[0];
     const stateDefault = await navigator.permissions.query({ name: 'notifications' }).then((s) => s.state);
     let typeErr = null;
     try { await navigator.permissions.query({ name: 'definitely-not-a-permission' }); } catch (e) { typeErr = e.name; }
-    return { plugins, mimes, identity, stateDefault, typeErr };
+    return { plugins, mimes, pluginMimes, hasMimeTypesProp, stateDefault, typeErr };
   });
 
   assert('S1 plugins.length === 5', shape.plugins.length === 5, shape.plugins.length);
@@ -60,8 +75,11 @@ function assert(name, cond, detail) {
     shape.plugins.every((p) => p.mimes.join(',') === 'application/pdf,text/pdf'), shape.plugins.map((p) => p.mimes));
   assert('S3 navigator.mimeTypes.length === 2', shape.mimes.length === 2, shape.mimes.length);
   assert('S4 enabledPlugin === "PDF Viewer"（首个插件）', shape.mimes.every((m) => m.plugin === 'PDF Viewer'), shape.mimes.map((m) => m.plugin));
-  const flatIdentity = [].concat.apply([], shape.identity);
-  assert('S5 共享实例恒等（plugins[i].mimeTypes[j] === mimeTypes[j]）', flatIdentity.length > 0 && flatIdentity.every(Boolean), shape.identity);
+  assert('S5a plugins[i][j].enabledPlugin 指向所属插件（原生实证）',
+    shape.pluginMimes.every((x) => x.ownerOk), shape.pluginMimes.map((x) => x.ownerOk));
+  assert('S5b plugins[i][j] 与 mimeTypes[j] 是不同实例（原生实证）',
+    shape.pluginMimes.every((x) => x.distinctFromTop), shape.pluginMimes.map((x) => x.distinctFromTop));
+  assert('S5c Plugin 无 mimeTypes 属性（原生 undefined）', shape.hasMimeTypesProp === false, shape.hasMimeTypesProp);
 
   // S7：denied → denied（换 context 钉 denied）
   const ctx2 = await browser.newContext();

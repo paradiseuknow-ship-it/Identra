@@ -177,18 +177,53 @@ async function applyAttachPageOverrides(page, fp, launchOpts) {
 // 零注入的干净 Chrome 在完全相同的出口上能直接放行，第一处被我们「造」出来的矛盾就是它。
 // 取值方式：注入尚未安装时读主线程原生值（Worker 看到的就是这两个值），
 // 所以调用点必须在 addInitScript 之前。失败只记日志、不改语义（保持启动可用）。
-async function alignHardwareToNative(fp, page, log) {
+// C231：硬件维度必须在**真实 http origin** 上读。实测同一台机器：about:blank 的
+// navigator.deviceMemory = 8（API 默认值），127.0.0.1 页面上 = 32（Chrome 158 已取消
+// 历史上限 8）。C230b 直接在首个页面（about:blank / 恢复会话页）上读，于是把 32 的
+// 机器写成 8：主线程 8、跨源 iframe 8、Worker 32 —— 同一页两套硬件，比不伪装更糟。
+// 做法与 P4.2 brands 捕获同源：一次性 127.0.0.1 捕获页，addInitScript 之前读原生。
+const _nativeHwCache = new Map();
+async function captureNativeHardware(context, cacheKey) {
+  if (!context) return null;
+  if (cacheKey && _nativeHwCache.has(cacheKey)) return _nativeHwCache.get(cacheKey);
+  let server = null;
+  let tempPage = null;
+  let result = null;
   try {
-    const native = await page.evaluate(() => ({
+    server = http.createServer((req, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      res.end('<html><body>hw-capture</body></html>');
+    });
+    await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });
+    const port = server.address().port;
+    tempPage = await newTrackedPage(context);
+    await tempPage.goto('http://127.0.0.1:' + port + '/', { waitUntil: 'load', timeout: 10000 });
+    result = await tempPage.evaluate(() => ({
       hc: Number(navigator.hardwareConcurrency) || 0,
       dm: Number(navigator.deviceMemory) || 0,
     }));
+  } catch (e) {
+    result = null;
+  } finally {
+    try { if (tempPage) await tempPage.close(); } catch (e) {}
+    try { if (server) server.close(); } catch (e) {}
+  }
+  if (result && (result.hc > 0 || result.dm > 0)) {
+    if (cacheKey) _nativeHwCache.set(cacheKey, result);
+  }
+  return result;
+}
+
+async function alignHardwareToNative(fp, context, cacheKey, log) {
+  try {
+    const native = await captureNativeHardware(context, cacheKey);
+    if (!native) return null;
     if (native.hc > 0 && native.hc !== fp.hardwareConcurrency) {
       (log || console.log)('[hw] hardwareConcurrency 对齐本机真实值: ' + fp.hardwareConcurrency + ' -> ' + native.hc + '（Worker 层绕过注入，两套值一眼看穿）');
       fp.hardwareConcurrency = native.hc;
     }
     if (native.dm > 0 && native.dm !== fp.deviceMemory) {
-      (log || console.log)('[hw] deviceMemory 对齐本机真实值: ' + fp.deviceMemory + ' -> ' + native.dm);
+      (log || console.log)('[hw] deviceMemory 对齐本机真实值: ' + fp.deviceMemory + ' -> ' + native.dm + '（跨源 iframe 可注入、Worker 不可，两套值一眼看穿）');
       fp.deviceMemory = native.dm;
     }
     return native;
@@ -1620,8 +1655,13 @@ async function _launchProfile(profile, proxies, opts) {
   let page = context.pages()[0];
   if (!page) page = await newTrackedPage(context);
 
-  // C230b：硬件维度对齐本机真实值 —— 必须在 addInitScript 之前读原生（之后再读就是自己的注入值）。
-  await alignHardwareToNative(fp, page);
+  // C230b/C231：硬件维度对齐本机真实值 —— 必须在 addInitScript 之前读原生，且必须
+  // 在真实 http origin 上读（about:blank 的 deviceMemory 是 API 默认值 8，见函数注释）。
+  await alignHardwareToNative(
+    fp,
+    context,
+    (launchOpts.executablePath || 'bundled') + '|' + (realVer || '') + '|' + (launchOpts.headless ? 'h' : 'f')
+  );
 
   // C230：接管模式下 launch option 不再生效 ⇒ 时区/地理/无头视口必须自己下 CDP，
   // 否则会出现「指纹声明 Europe/Paris，Date/Intl 却报 Asia/Shanghai」这种更硬的不一致。
