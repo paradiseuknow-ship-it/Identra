@@ -216,6 +216,8 @@ export default function App() {
   // C244：正在跑的预热状态（id -> {status, startedAt, tail}）⇒ 卡片上能显示「养 Cookie 进行中…」。
   // 此前预热状态只活在轮询闭包里，界面永远看不到「正在跑」——用户只能刷新页面去猜。
   const [warmupStates, setWarmupStates] = useState({});
+  // C244：已探查过的环境 id —— 防止 profiles 变化时重复探查同���个环境
+  const probedProfiles = useRef({});
   const stopWarmupPoll = (id) => {
     const t = warmupPolls.current[id];
     if (t) { clearTimeout(t); delete warmupPolls.current[id]; }
@@ -233,6 +235,8 @@ export default function App() {
         delete warmupPolls.current[id];
         // 终态：从「进行中」列表里摘掉（失败/取消也要摘，否则卡片永远显示进行中）
         setWarmupStates((m) => { const n = { ...m }; delete n[id]; return n; });
+        // 已探查过 ⇒ 允许下次 profiles 变化时重新探（新一轮预热可能又跑起来了）
+        delete probedProfiles.current[id];
         const tst = buildWarmupToast(w);
         if (tst) toastBus.emit(tst.msg, tst.ok, { detail: tst.detail, durationMs: tst.durationMs });
         return;
@@ -253,34 +257,35 @@ export default function App() {
   // 此前 pollWarmup 只在「刚点启动 / 刚点养 Cookie」时挂上 ⇒ 用户刷新页面（或关掉再打开
   // 控制台）后，正在跑的那一轮预热就没人盯了：既没有进度、也没有完成提示，
   // 用户只能靠反复刷新页面去看结果 —— 这正是「这个页面只有重新打开才能刷新」的另一半。
-  // 现在挂载时主动探一次：凡是状态为 running/starting 的环境，重新挂上轮询。
-  const profilesRef = useRef([]);
-  useEffect(() => { profilesRef.current = profiles || []; }, [profiles]);
-  const resumedWarmups = useRef({});
+  //
+  // ⚠ 依赖必须挂在 **profiles 加载完成** 上，不能只在挂载时跑一次：
+  //   挂载那一刻 profiles 还是空数组（loadProfiles 是异步的）⇒ 探查会扫到 0 个环境，
+  //   什么也接不回来。这是我第一版实现的真 bug，由端到端测试抓出（卡片不显示「进行中」）。
+  //   所以：profiles 一变（首次加载完成 / 之后有增删）就重新探查一次；
+  //   已经挂上轮询的跳过，避免两条链并行。
   useEffect(() => {
     let alive = true;
     (async () => {
-      const list = profilesRef.current || [];
-      for (const p of list) {
+      for (const p of profiles || []) {
         if (!alive) return;
+        if (probedProfiles.current[p.id]) continue;
+        probedProfiles.current[p.id] = true;
         try {
           const r = await api.warmup(p.id);
           if (!alive) return;
           const w = r && r.warmup;
           if (w && isWarmupRunning(w)) {
             // 已经在轮询的不要重复挂（避免两条链并行 → 同一提示弹两次）
-            if (!warmupPolls.current[p.id]) {
-              resumedWarmups.current[p.id] = true;
-              pollWarmup(p.id);
-            }
+            if (!warmupPolls.current[p.id]) pollWarmup(p.id);
+          } else if (w && WARMUP_FINAL_STATES.indexOf(w.status) >= 0) {
+            // 终态（例如刚跑完）：把状态写进卡片，用户刷新后仍能看到最终结果
+            setWarmupStates((m) => ({ ...m, [p.id]: w }));
           }
         } catch (e) { /* 静默：该环境没有预热记录 / 网络抖动 */ }
       }
     })();
     return () => { alive = false; };
-    // 只在挂载时跑一次：后续新启动的预热由 launch / warmupNow 负责挂轮询
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [profiles]);
 
   // C227：启动/重启是**长动作**（真机实测 41s：先经代理解析出口 IP，再拉起内核），
   // 而此前点击后界面零变化 —— 用户只能看到「点了没反应」，然后怀疑是坏了（2026-11-27 用户实测反馈）。

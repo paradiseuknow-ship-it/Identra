@@ -106,11 +106,19 @@ t('C2 emulationHelper 已 require 进服务端', () => {
 });
 
 // ---------------- D 组：前端重开接回（C244） ----------------
-t('D1 前端挂载时会探查各环境预热状态并重新挂轮询', () => {
+t('D1 前端会在 profiles 加载后探查各环境预热状态并重新挂轮询', () => {
   const src = fs.readFileSync(path.join(ROOT, 'client', 'src', 'App.jsx'), 'utf8');
   assert.ok(/api\.warmup\(/.test(src), '未调用 api.warmup');
   assert.ok(/pollWarmup\(p\.id\)/.test(src), '未重新挂轮询');
   assert.ok(/isWarmupRunning\(w\)/.test(src), '未按运行态判定');
+  // ⚠ 关键：探查必须依赖 **profiles**（异步加载完成），不能只在挂载时跑一次 ——
+  //   挂载那一刻 profiles 还是空数组 ⇒ 探查扫到 0 个环境，什么也接不回来。
+  //   （第一版就是这么写的，被端到端测试抓出来：卡片不显示「进行中」。）
+  const i = src.indexOf('probedProfiles.current[p.id] = true');
+  assert.ok(i > 0, '未标记已探查环境');
+  const seg = src.slice(Math.max(0, i - 3000), i + 4000);
+  assert.ok(/\}, \[profiles\]\)/.test(seg), '探查 effect 未依赖 profiles');
+  assert.ok(/useEffect\(\(\) => \{/.test(seg), '未用 useEffect');
 });
 t('D2 前端把预热状态渲染到卡片上', () => {
   const src = fs.readFileSync(path.join(ROOT, 'client', 'src', 'App.jsx'), 'utf8');
