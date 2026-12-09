@@ -39,6 +39,7 @@ const identity = require('./identity'); // CAP-O1：User/Workspace/RBAC 身份�
 const audit = require('./audit'); // CAP-O2：独立安全审计流
 const fpTemplates = require('./fpTemplates'); // CAP-A1：指纹模板库
 const proxyPool = require('./proxyPool'); // CAP-B1：代理池健康度与轮换
+const ipUsage = require('./ipUsage'); // C238：出口 IP 使用历史（复用检测）
 const warmup = require('./warmup'); // C221：启动后自动 Cookie 预热（外部 Python 进程编排）
 
 const app = express();
@@ -797,8 +798,13 @@ proxyRouter.post('/proxies/:id/check', async (req, res) => {
     const result = await checkProxy(p);
     proxyPool.recordCheck(p, result); // CAP-B1：健康档案（滑动窗口 + 连续计数）
     db.saveProxies(list);
-    auditReq(req, 'proxy.check', 'proxy', p.id, { ok: !!result.ok });
-    res.json({ ...result, health: proxyPool.metricsOf(p) });
+    // C238：这个出口 IP 之前被哪个环境用过、哪天用的。**只查不写**——检测是观测不是使用，
+    // 若把检测也记进历史，用户连点两次检测就会自我判成「复用」。
+    const ipUsageInfo = result && result.ip
+      ? ipUsage.lookup(result.ip, { workspaceId: req.identityUser ? req.identityUser.currentWorkspaceId : '' })
+      : null;
+    auditReq(req, 'proxy.check', 'proxy', p.id, { ok: !!result.ok, ip: result.ip || null, ipReused: !!(ipUsageInfo && ipUsageInfo.reused) });
+    res.json({ ...result, health: proxyPool.metricsOf(p), ipUsage: ipUsageInfo });
   } catch (e) {
     res.status(500).json({ ok: false, error: String(e.message || e).slice(0, 300) });
   }
@@ -846,7 +852,11 @@ proxyRouter.post('/proxies/:id/check-geo', async (req, res) => {
     if (!p) return res.status(404).json({ error: 'not found' });
     if (!guardResource(res, req.identityUser, p, 'profile:use')) return;
     const result = await checkProxyGeo(p);
-    res.json(result);
+    // C238：Geo 检测同样带出复用信息（用户在这条路径上也会看到「这 IP 用过没有」）
+    const ipUsageInfo = result && result.ip
+      ? ipUsage.lookup(result.ip, { workspaceId: req.identityUser ? req.identityUser.currentWorkspaceId : '' })
+      : null;
+    res.json({ ...result, ipUsage: ipUsageInfo });
   } catch (e) {
     res.status(e.status || 500).json({ ok: false, error: String(e.message || e).slice(0, 200) });
   }
@@ -854,7 +864,15 @@ proxyRouter.post('/proxies/:id/check-geo', async (req, res) => {
 proxyRouter.post('/proxies/check-inline', async (req, res) => {
   try {
     const result = await checkProxy(req.body || {});
-    res.json(result);
+    // C238：内联代理（未入代理库）也要能查出「这个 IP 之前用过没有」。
+    // body.profileId 是当前正在编辑的环境 ⇒ 排除它自己（别提示它自己用过）。
+    const ipUsageInfo = result && result.ip
+      ? ipUsage.lookup(result.ip, {
+        workspaceId: req.identityUser ? req.identityUser.currentWorkspaceId : '',
+        excludeProfileId: (req.body && req.body.profileId) || null,
+      })
+      : null;
+    res.json({ ...result, ipUsage: ipUsageInfo });
   } catch (e) {
     res.status(500).json({ ok: false, error: String(e.message || e).slice(0, 200) });
   }
@@ -914,6 +932,25 @@ browserRouter.post('/browser/:id/launch', async (req, res) => {
     // 正向回执「体检通过 · 住宅宽带 (Orange / FR) · <ip>」+「已自动优化对齐：…」，
     // 让用户能确认体检与对齐真的执行过。只读附加字段，未启动/无出口信息时为 null。
     const launchSummary = browserManager.getLastLaunchSummary(p.id);
+    // C238：记录本次**真实使用**的出口 IP —— 这是「哪天用过」的事实源。
+    // 启动成功 ⇒ 出口已解析出来，此刻记录最准。检测不写历史（观测 ≠ 使用）。
+    // 查回复用时排除当前环境自己：同一环境反复重启不算「别人用过」。
+    let ipUsageInfo = null;
+    if (launchSummary && launchSummary.ip) {
+      try {
+        const wsId = req.identityUser ? req.identityUser.currentWorkspaceId : '';
+        ipUsage.record(launchSummary.ip, {
+          workspaceId: wsId,
+          profileId: p.id,
+          profileName: p.name,
+          proxyId: p.proxyId || null,
+          source: 'launch',
+        });
+        ipUsageInfo = ipUsage.lookup(launchSummary.ip, { workspaceId: wsId, excludeProfileId: p.id });
+      } catch (e) {
+        ipUsageInfo = null; // 历史记录失败绝不影响启动结果
+      }
+    }
     // C220：回传 CDP 端点（含代查的 webSocketDebuggerUrl），外部脚本照此 connect_over_cdp。
     // 未请求端口 / 会话不带端口 ⇒ null，脚本自行走「无端口」分支。
     const cdp = await browserManager.describeCdp(p.id);
@@ -943,7 +980,7 @@ browserRouter.post('/browser/:id/launch', async (req, res) => {
       // 也可能是全局关，两者排障方向完全不同。
       warmupAutoEnabled: autoState.auto,
     });
-    res.json({ ok: true, running: true, proxySwitched, envHealth, launchSummary, cdp, warmup: warmupState, warmupAuto: autoState.auto });
+    res.json({ ok: true, running: true, proxySwitched, envHealth, launchSummary, cdp, warmup: warmupState, warmupAuto: autoState.auto, ipUsage: ipUsageInfo });
   } catch (e) {
     res.status(500).json({ ok: false, error: String(e.message || e).slice(0, 300) });
   }

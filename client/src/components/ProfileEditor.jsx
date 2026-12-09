@@ -3,6 +3,23 @@ import api from '../api';
 import { useEscapeClose } from '../lib/useEscapeClose.mjs';
 import { fmtGeo } from '../ui/kit';
 
+// C238：把「哪天用过」变成人话（本地时区）。
+function fmtWhen(ts) {
+  if (!ts) return '时间未知';
+  const d = new Date(ts);
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+// C238：把出口 IP 复用信息拼成一句人话。
+function describeIpUsage(u) {
+  if (!u || !u.reused) return '';
+  const names = (u.usedBy || []).map((x) => x.profileName || x.profileId || '未知环境');
+  const uniq = names.filter((v, i) => names.indexOf(v) === i);
+  const who = uniq.slice(0, 3).join('、') + (uniq.length > 3 ? ` 等 ${uniq.length} 个环境` : '');
+  return `该出口 IP 已被使用 ${u.totalUses} 次（${who}），最近一次 ${fmtWhen(u.lastUsedAt)}`;
+}
+
 const OS_OPTIONS = ['Windows', 'macOS', 'Linux', 'Android', 'iOS'];
 const BROWSER_OPTIONS = ['Chrome', 'Edge', 'Safari'];
 const WEBRTC_OPTIONS = [
@@ -250,7 +267,7 @@ export default function ProfileEditor({ profile, proxies, onClose, onSaved, noti
         <div className="flex flex-1 min-h-0">
           <div ref={mainRef} className="flex-1 overflow-y-auto p-5 space-y-6">
             <div data-tab="basic" ref={sectionRefs.basic}><BasicTab form={form} setField={setField} setOv={setOv} isNew={isNew} templates={templates} /></div>
-            <div data-tab="proxy" ref={sectionRefs.proxy}><ProxyTab form={form} setField={setField} proxies={proxies} /></div>
+            <div data-tab="proxy" ref={sectionRefs.proxy}><ProxyTab form={form} setField={setField} proxies={proxies} profileId={profile?.id || null} /></div>
             <div data-tab="account" ref={sectionRefs.account}><AccountTab form={form} setField={setField} setBehavior={setBehavior} vault={vault} setVault={setVault} vaultSummary={vaultSummary} /></div>
             <div data-tab="fingerprint" ref={sectionRefs.fingerprint}><FingerprintTab form={form} setField={setField} setOv={setOv} setNested={setNested} fp={fp} refreshPreview={refreshPreview} /></div>
             <div data-tab="advanced" ref={sectionRefs.advanced}><AdvancedTab form={form} setField={setField} setOv={setOv} /></div>
@@ -440,7 +457,7 @@ function BasicTab({ form, setField, setOv, isNew, templates }) {
   );
 }
 
-function ProxyTab({ form, setField, proxies }) {
+function ProxyTab({ form, setField, proxies, profileId }) {
   const [result, setResult] = useState(null);
   const [checking, setChecking] = useState(false);
   const inline = (() => {
@@ -468,6 +485,9 @@ function ProxyTab({ form, setField, proxies }) {
         server: `${inline.host}:${inline.port}`,
         username: inline.username || '',
         password: inline.password || '',
+        // C238：告诉服务端「当前是哪个环境」，检测自己代理时排除自己 ——
+        // 否则编辑 222 会提示「该 IP 已被 222 使用过」，是在提示它自己。
+        profileId: profileId || null,
       });
       // 后端识别出实际可用协议与当前选择不一致时，自动修正类型
       if (r.ok && r.detectedType && r.detectedType !== inline.type) {
@@ -547,6 +567,15 @@ function ProxyTab({ form, setField, proxies }) {
                   ? `检测通过${result.detectedType && result.detectedType !== inline.type ? `（已自动识别为 ${result.detectedType.toUpperCase()}）` : ''}: ${result.ip} (${result.latencyMs}ms)`
                   : `检测失败: ${result.error}`}
               </div>
+            )}
+            {/* C238：出口 IP 复用提示 —— 这个 IP 之前被哪个环境用过、哪天用的 */}
+            {result && result.ok && result.ipUsage && result.ipUsage.reused && (
+              <div className="text-sm text-amber-300 bg-amber-900/30 border border-amber-800/60 rounded px-3 py-2">
+                ⚠ {describeIpUsage(result.ipUsage)} —— 建议更换代理出口，避免同一 IP 关联到多个环境
+              </div>
+            )}
+            {result && result.ok && result.ipUsage && !result.ipUsage.reused && (
+              <div className="text-xs text-slate-500">该出口 IP 未被其他环境使用过</div>
             )}
           </div>
         )}

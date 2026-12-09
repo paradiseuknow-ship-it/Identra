@@ -17,6 +17,16 @@ session cookie —— 等于这趟白跑。这是「欧洲出口环境」最容�
 约定：**只点「全部同意」**。刻意不点「仅必要 / 拒绝」—— 那等于让这趟浏览白跑。
 只出现「Manage settings」而没有直接同意按钮时，本模块不硬点（那会开出二级弹窗，
 反而制造异常行为），只记一条 note 交给上层。
+
+C237 修的是「点错元素 + 假成功」：
+    Ouest-France 实测（法国站）——真正的按钮「Tout Accepter」在首屏 y≈1132，
+    而正文深处 y≈15141 有个 44x44 的「OK」按钮。旧实现按 pattern 顺序取第一个
+    命中，/^(got it|ok)$/ 排在法语规则之前 ⇒ 跑去点了那个看不见的 OK，弹窗纹丝
+    不动，报告却写「已点同意 Cookie 弹窗」。历史上该站 10 次预热有 9 次记的都是
+    /^(got it|ok)$/ —— 假成功是常态，不是偶发。
+    两处根因：① 弱语义规则排在高置信规则前面；② 探测完全不看元素位置。
+    修法：pattern 重排（高置信在前、^(got it|ok)$ 压到最后），候选按
+    「是否在浮层内 + 是否在视口内」打分；并且**点击后复查**，弹窗没消失就不算成功。
 """
 
 from __future__ import annotations
@@ -59,35 +69,37 @@ SHADOW_SELECTORS: List[str] = [
 ]
 
 # ---------------------------------------------------------------------------
-# ② 文本兜底（多语言）。顺序＝优先级。
+# ② 文本兜底（多语言）。**顺序＝优先级，且顺序本身就是语义强弱的排序**。
+# C237：以前 ^(got it|ok)$ 排在第 7 位，任何页面只要正文里有个「OK」按钮就会
+# 被它抢走（Ouest-France 就是这么坏的）。语义最弱的规则必须压到最后。
 # ---------------------------------------------------------------------------
 TEXT_PATTERNS: List[str] = [
+    # ── A. 明确的「全部同意」：看见就该点，最强信号
     r"accept all( cookies)?",
     r"accept all and continue",
-    r"i accept",
-    r"allow all",
-    r"agree to all",
-    # C222：美式站常见按钮就是单一 "Agree"——用锚点限定，避免点中「Agree to terms」
-    # 这种会跳到条款页的链接。
-    r"^agree$",
-    r"^(got it|ok)$",
-    # 德语
-    r"alle akzeptieren",
-    r"alle cookies akzeptieren",
-    r"^akzeptieren$",
-    r"einverstanden",
-    r"zustimmen",
-    r"alle zulassen",
-    # 法语 / 西语 / 意语 / 荷语
     r"tout accepter",
     r"accepter tout",
-    r"^accepter$",
-    r"j'accepte",
+    r"alle akzeptieren",
+    r"alle cookies akzeptieren",
+    r"alles accepteren",
     r"aceptar todo",
     r"accetta tutto",
     r"accetto tutti",
+    r"allow all",
+    r"agree to all",
+    # ── B. 单语「同意/接受」（多为锚定式，避免点中「Agree to terms」这类链接）
+    r"i accept",
+    r"^accepter$",
+    r"^j'accepte$",
+    r"^akzeptieren$",
+    r"^einverstanden$",
+    r"^zustimmen$",
+    r"^alle zulassen$",
     r"^accetto$",
-    r"alles accepteren",
+    r"^agree$",
+    # ── C. 兜底：语义最弱（"OK"/"Got it" 在正文里到处都是）
+    #     只有在页面上找不到更明确的同意按钮时才轮得到它。
+    r"^(got it|ok)$",
     # 中文
     r"全部接受",
     r"同意全部",
@@ -118,28 +130,70 @@ FIND_SELECTOR_JS = """(sels) => {
   return null;
 }"""
 
-# 一次往返嗅探文本按钮：找到就打个临时标记，交给上层用拟人点击
-FIND_TEXT_JS = """(pats) => {
+# 一次往返嗅探文本按钮：选出「最像同意按钮」的那一个并打临时标记。
+#
+# C237：旧实现只按 pattern 顺序取第一个命中，且**不看元素在页面什么位置**。
+# Ouest-France 实测：真正的「Tout Accepter」在首屏 y=1132，而正文深处 y=15141
+# 有个 44x44 的「OK」按钮先被 /^(got it|ok)$/ 命中 —— 于是产品跑去点了那个
+# 看不见的 OK，弹窗纹丝不动，却在报告里写「已点同意 Cookie 弹窗」（假成功）。
+# 修法：给候选打分，位置比 pattern 顺序更能区分「真按钮」和「正文里的巧合文字」。
+#   +2 在 fixed/sticky 容器内（CMP 弹窗几乎都是浮层）
+#   +1 在视口内（真实用户只能点看得见的）
+# 排序：pattern 优先级优先，其次分数。这样法语站不会被英文弱规则抢走。
+# 第二个参数 skip：已试过但没生效的按钮文本，跳过它们避免原地打转。
+FIND_TEXT_JS = """(args) => {
+  const pats = args[0] || [];
+  const skip = args[1] || [];
   const nodes = Array.from(document.querySelectorAll(
     'button, [role=button], a, input[type=button], input[type=submit]'));
-  for (const p of pats) {
-    let re;
-    try { re = new RegExp(p, 'i'); } catch (e) { continue; }
-    for (const n of nodes) {
-      // input 类按钮的文字在 value 上（Amazon 的 #sp-cc-accept 就是这种）
-      const raw = (n.innerText || n.textContent || n.value || '');
-      const t = String(raw).replace(/\\s+/g, ' ').trim();
-      if (!t || t.length > 60) continue;
-      if (!re.test(t)) continue;
-      const r = n.getBoundingClientRect();
-      if (r.width < 8 || r.height < 8) continue;
-      const st = window.getComputedStyle(n);
-      if (st && (st.display === 'none' || st.visibility === 'hidden')) continue;
-      n.setAttribute('data-cw-consent', p);
-      return p;
+  const vh = window.innerHeight || 800;
+  const inOverlay = (el) => {
+    let p = el;
+    for (let i = 0; i < 8 && p && p !== document.body; i++) {
+      const st = window.getComputedStyle(p);
+      if (st && (st.position === 'fixed' || st.position === 'sticky')) return true;
+      p = p.parentElement;
+    }
+    return false;
+  };
+  let best = null;
+  for (const n of nodes) {
+    // input 类按钮的文字在 value 上（Amazon 的 #sp-cc-accept 就是这种）
+    const raw = (n.innerText || n.textContent || n.value || '');
+    const t = String(raw).replace(/\\s+/g, ' ').trim();
+    if (!t || t.length > 60) continue;
+    if (skip.indexOf(t) >= 0) continue;
+    let pi = -1;
+    for (let i = 0; i < pats.length; i++) {
+      let re;
+      try { re = new RegExp(pats[i], 'i'); } catch (e) { continue; }
+      if (re.test(t)) { pi = i; break; }
+    }
+    if (pi < 0) continue;
+    const r = n.getBoundingClientRect();
+    if (r.width < 8 || r.height < 8) continue;
+    const st = window.getComputedStyle(n);
+    if (st && (st.display === 'none' || st.visibility === 'hidden')) continue;
+    const vis = (r.top >= -40 && r.top <= vh && r.bottom > 0);
+    const score = (inOverlay(n) ? 2 : 0) + (vis ? 1 : 0);
+    // C237：三层分档 —— 「在弹窗浮层里」是硬事实，「语义强弱」是软信号。
+    //   tier 2 = 在浮层内（CMP 弹窗几乎都是浮层）⇒ 值得点
+    //   tier 1 = 在视口内 且 命中高置信规则（accept all / tout accepter ...）⇒ 可点
+    //   tier 0 = 其余（弱规则如 "Ok"/"Got it" 且不在浮层）⇒ 一律不当成同意按钮
+    // 20 Minutes 实测：页面没有 CMP，但顶部搜索框的「Ok」(18x20) 会被弱规则命中；
+    // 只有 tier 0 被排除，才不会跑去点搜索按钮。
+    const ov = inOverlay(n);
+    const highConf = pi < 12;        // 规则表前 12 条＝明确的「全部同意」
+    const tier = ov ? 2 : (vis && highConf ? 1 : 0);
+    if (!best || tier > best.tier
+        || (tier === best.tier && (pi < best.pi || (pi === best.pi && score > best.score)))) {
+      best = { el: n, tier: tier, pi: pi, score: score, text: t };
     }
   }
-  return null;
+  if (!best || best.tier === 0) return null;   // 弱信号且不在浮层 ⇒ 不是同意按钮
+  document.querySelectorAll('[data-cw-consent]').forEach((e) => e.removeAttribute('data-cw-consent'));
+  best.el.setAttribute('data-cw-consent', pats[best.pi]);
+  return { pat: pats[best.pi], idx: best.pi, score: best.score, text: best.text };
 }"""
 
 
@@ -164,15 +218,30 @@ def _click_in_frame(page, handle) -> bool:
         return False
 
 
-def _probe_and_click(page, note: list) -> bool:
-    """在全部 frame 里嗅探一次并尝试点击同意按钮。命中返回 True。"""
+def _probe_text(frame, skipped: set):
+    """在单帧里嗅探「最佳文本候选」。返回 dict 或 None。失败不抛。"""
+    try:
+        return frame.evaluate(FIND_TEXT_JS, [TEXT_PATTERNS, sorted(skipped)])
+    except Exception:
+        return None
+
+
+def _probe_and_click(page, note: list, skipped: Optional[set] = None) -> bool:
+    """在全部 frame 里嗅探一次并尝试点击同意按钮。
+
+    返回 True = 点击已发生**且复查确认候选消失**（弹窗真的被关掉）。
+    C237：文本分支点击后必须复查 —— 旧实现只要点击动作没抛异常就当成功，
+    于是「点了一个看不见的 OK」也会被记成「已点同意」（假成功）。
+    """
+    skipped = skipped if skipped is not None else set()
+
     for frame in _frames(page):
         # ---- A. 已知 CMP 选择器（一次往返嗅探）----
         try:
             sel = frame.evaluate(FIND_SELECTOR_JS, KNOWN_SELECTORS)
         except Exception:
             sel = None
-        if sel:
+        if sel and sel not in skipped:
             try:
                 loc = frame.locator(sel).first
                 if loc.count() > 0 and loc.is_visible(timeout=500):
@@ -182,22 +251,35 @@ def _probe_and_click(page, note: list) -> bool:
             except Exception:
                 pass
 
-        # ---- B. 文本按钮（一次往返嗅探 + 标记）----
+        # ---- B. 文本按钮（一次往返嗅探 + 标记 + 点击 + 复查）----
+        info = _probe_text(frame, skipped)
+        if not info:
+            continue
         try:
-            pat = frame.evaluate(FIND_TEXT_JS, TEXT_PATTERNS)
+            handle = frame.query_selector("[data-cw-consent]")
         except Exception:
-            pat = None
-        if pat:
-            try:
-                handle = frame.query_selector("[data-cw-consent]")
-                if handle is not None and _click_in_frame(page, handle):
-                    note.append(f"consent: 命中文本按钮 /{pat}/")
-                    return True
-            except Exception:
-                pass
+            handle = None
+        if handle is None:
+            continue
+        if not _click_in_frame(page, handle):
+            skipped.add(info.get("text") or "")
+            continue
+
+        page.wait_for_timeout(900)
+        # 复查：同一段文本仍是最佳候选 ⇒ 说明这个按钮不是关掉弹窗的那个。
+        after = _probe_text(frame, skipped)
+        if after and after.get("text") == info.get("text"):
+            skipped.add(info.get("text") or "")
+            note.append("consent: 点了「%s」但弹窗仍在，换下一个候选" % str(info.get("text"))[:24])
+            continue
+        note.append("consent: 点掉「%s」（/%s/，score=%s）"
+                    % (str(info.get("text"))[:30], info.get("pat"), info.get("score")))
+        return True
 
     # ---- C. shadow DOM 兜底（只在主文档，locator 会自动穿透 open shadow root）----
     for sel in SHADOW_SELECTORS:
+        if sel in skipped:
+            continue
         try:
             loc = page.locator(sel).first
             if loc.count() > 0 and loc.is_visible(timeout=500):
@@ -221,8 +303,9 @@ def accept_consent(page, wait_s: float = 1.5, max_attempts: int = 3,
     note = note if note is not None else []
     page.wait_for_timeout(int(wait_s * 1000))   # CMP 脚本普遍延迟注入
 
+    skipped: set = set()
     for attempt in range(max_attempts):
-        if _probe_and_click(page, note):
+        if _probe_and_click(page, note, skipped):
             page.wait_for_timeout(1200)
             try:
                 page.wait_for_load_state("domcontentloaded", timeout=5000)
@@ -238,7 +321,11 @@ def accept_consent(page, wait_s: float = 1.5, max_attempts: int = 3,
         body_text = page.inner_text("body", timeout=2000)[:4000]
     except Exception:
         body_text = ""
-    if body_text and MANAGE_HINTS.search(body_text):
+    # C237：点过候选却没关掉弹窗时，绝不能写「未发现同意弹窗」—— 那是假信息。
+    if skipped:
+        note.append("consent: 试过 %d 个候选都没关掉弹窗（已试：%s），放弃"
+                    % (len(skipped), "、".join(sorted(skipped))[:60]))
+    elif body_text and MANAGE_HINTS.search(body_text):
         note.append("consent: 有弹窗但只有 Manage/Settings 类入口，未强行二级操作")
     else:
         note.append("consent: 未发现同意弹窗")

@@ -9,12 +9,32 @@ const HEALTH_STYLE = {
 };
 const HEALTH_LABEL = { healthy: '健康', unchecked: '未检', degraded: '降级', dead: '失效' };
 
+// C238：把「哪天用过」变成人话（本地时区）。
+function fmtWhen(ts) {
+  if (!ts) return '时间未知';
+  const d = new Date(ts);
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+// C238：把复用信息拼成一句人话。
+function describeIpUsage(u) {
+  if (!u || !u.reused) return '';
+  const names = (u.usedBy || []).map((x) => x.profileName || x.profileId || '未知环境');
+  const uniq = names.filter((v, i) => names.indexOf(v) === i);
+  const who = uniq.slice(0, 3).join('、') + (uniq.length > 3 ? ` 等 ${uniq.length} 个环境` : '');
+  return `该出口 IP 已被使用 ${u.totalUses} 次（${who}），最近一次 ${fmtWhen(u.lastUsedAt)}`;
+}
+
 export default function ProxyPanel({ proxies, onChange, notify, requestConfirm }) {
   const emptyForm = { name: '', type: 'socks5', server: '', username: '', password: '', refreshUrl: '', ipLookupChannel: 'ipify' };
   const [form, setForm] = useState(emptyForm);
   const [editing, setEditing] = useState(null); // C37: 正在编辑的代理 id（null = 新增模式）
   const [checking, setChecking] = useState(null);
   const [geoChecking, setGeoChecking] = useState(null);
+  // C238：最近一次检测得到的出口 IP 复用信息（proxyId → ipUsage）。
+  // 服务端只在「检测」时**查询**历史、不写入历史（观测 ≠ 使用）。
+  const [ipUsageMap, setIpUsageMap] = useState({});
   const [health, setHealth] = useState(null);
 
   const loadHealth = useCallback(async () => {
@@ -70,9 +90,16 @@ export default function ProxyPanel({ proxies, onChange, notify, requestConfirm }
     setGeoChecking(id);
     try {
       const r = await api.checkProxyGeo(id);
+      // C238：Geo 检测同样带出复用信息
+      setIpUsageMap((m) => ({ ...m, [id]: r.ipUsage || null }));
       if (r.ok) {
         const g = r.geo || {};
-        notify(`出口 Geo: ${r.ip} · ${g.country || '?'}${g.city ? ' ' + g.city : ''}${r.detectedType ? ' (实际协议 ' + r.detectedType + ')' : ''} ${r.latencyMs}ms`);
+        const geo = `出口 Geo: ${r.ip} · ${g.country || '?'}${g.city ? ' ' + g.city : ''}${r.detectedType ? ' (实际协议 ' + r.detectedType + ')' : ''} ${r.latencyMs}ms`;
+        if (r.ipUsage && r.ipUsage.reused) {
+          notify(`${geo} — ⚠ ${describeIpUsage(r.ipUsage)}`, false);
+        } else {
+          notify(geo);
+        }
       } else {
         notify('Geo 检测失败: ' + (r.error || 'unknown'), false);
       }
@@ -84,7 +111,15 @@ export default function ProxyPanel({ proxies, onChange, notify, requestConfirm }
     setChecking(id);
     try {
       const r = await api.checkProxy(id);
-      notify(r.ok ? `检测通过: ${r.ip} (${r.latencyMs}ms)` : `检测失败: ${r.error}`);
+      // C238：出口 IP 是否被其他环境用过（服务端只查不写）
+      setIpUsageMap((m) => ({ ...m, [id]: r.ipUsage || null }));
+      if (!r.ok) {
+        notify('检测失败: ' + r.error);
+      } else if (r.ipUsage && r.ipUsage.reused) {
+        notify(`检测通过: ${r.ip} (${r.latencyMs}ms) — ⚠ ${describeIpUsage(r.ipUsage)}`, false);
+      } else {
+        notify(`检测通过: ${r.ip} (${r.latencyMs}ms) · 该出口 IP 未被其他环境使用过`);
+      }
       onChange(); loadHealth();
     } catch (e) { notify(e.message, false); }
     finally { setChecking(null); }
@@ -159,6 +194,15 @@ export default function ProxyPanel({ proxies, onChange, notify, requestConfirm }
                 <span className={`ml-2 px-1.5 py-0.5 rounded text-xs ${HEALTH_STYLE[healthOf(p.id).status] || HEALTH_STYLE.unchecked}`}>
                   {HEALTH_LABEL[healthOf(p.id).status] || '未检'}
                   {healthOf(p.id).checked ? ` · ${healthOf(p.id).checked}次` : ''}
+                </span>
+              )}
+              {/* C238：出口 IP 被别的环境用过的标记（检测后出现） */}
+              {ipUsageMap[p.id] && ipUsageMap[p.id].reused && (
+                <span
+                  className="ml-2 px-1.5 py-0.5 rounded text-xs bg-amber-900/40 text-amber-300"
+                  title={describeIpUsage(ipUsageMap[p.id])}
+                >
+                  ⚠ IP 复用 · {ipUsageMap[p.id].totalUses}次 · 最近 {fmtWhen(ipUsageMap[p.id].lastUsedAt)}
                 </span>
               )}
             </div>
