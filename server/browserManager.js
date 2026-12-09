@@ -2116,7 +2116,8 @@ function __setSessionForTest(profileId, session) {
     profileId,
     startedAt: Date.now(),
     shimServers: [],
-    chromePid: null,
+    // C245：允许测试注入 chromePid（此前硬编码 null ⇒ 无法测「进程已死」这条判据）
+    chromePid: session.chromePid || null,
     pages: page ? [page] : [],
     activePageIndex: 0,
     behavior: {},
@@ -2125,8 +2126,102 @@ function __setSessionForTest(profileId, session) {
   return true;
 }
 
+// C245：进程是否仍存活（不额外起子进程）。
+// process.kill(pid, 0) 是标准的「探测存在性」用法：进程不存在抛 ESRCH，
+// 存在但无权限抛 EPERM（也算存活）。Windows 上同样适用。
+function isPidAlive(pid) {
+  const n = Number(pid);
+  if (!Number.isInteger(n) || n <= 0) return false;
+  try {
+    process.kill(n, 0);
+    return true;
+  } catch (e) {
+    // EPERM/EACCES ⇒ 进程在，只是我们无权探测 ⇒ 视为存活
+    return e && (e.code === 'EPERM' || e.code === 'EACCES');
+  }
+}
+
+// C245：会话的**真实**存活状态。
+// 为什么要单独判：`sessions` 只是内存 Map —— ① 用户手动把浏览器窗口关了，
+// 记录还在 ⇒ 界面显示「运行中」而实际窗口已关；② 后端重启后 Map 清零 ⇒
+// 显示「已停止」而 chrome 进程还活着。两种都是「状态与现实不一致」。
+// 判据（任一成立即视为已死）：
+//   · context 已关闭（Playwright 会话被销毁）；
+//   · 已知 chromePid 且该进程已不存在（浏览器被外部杀掉）。
+function sessionAlive(session) {
+  if (!session) return false;
+  try {
+    if (session.context && typeof session.context.isClosed === 'function' && session.context.isClosed()) return false;
+  } catch (e) { /* 探测失败按存活处理（保守：宁可显示运行中，也不要误杀） */ }
+  if (session.chromePid) {
+    if (!isPidAlive(session.chromePid)) return false;
+  }
+  return true;
+}
+
+// C245：清理已死但仍留在 sessions 里的会话（浏览器被外部关掉的情况）。
+// 只从 Map 里摘除，不做进程操作（进程已经没了）。
+function pruneDeadSessions() {
+  const dead = [];
+  for (const [id, s] of sessions) {
+    if (!sessionAlive(s)) dead.push(id);
+  }
+  for (const id of dead) {
+    try { sessions.delete(id); } catch (e) {}
+  }
+  return dead;
+}
+
 function isRunning(profileId) {
-  return sessions.has(profileId);
+  // C245：先剔除已死的会话，再判断 —— 否则外部关掉浏览器后界面永远显示「运行中」。
+  const s = sessions.get(profileId);
+  if (!s) return false;
+  if (!sessionAlive(s)) {
+    try { sessions.delete(profileId); } catch (e) {}
+    return false;
+  }
+  return true;
+}
+
+// C245：批量版的运行态判定（给列表接口用）。
+// 为什么需要它：`/api/profiles` 会对**每个**环境调 isRunning；若每个都做一次
+// 进程存活探测（process.kill），在几十个环境 + 5 秒轮询下是不必要的系统调用开销。
+// 这里做一次**进程枚举**（一次 Win32 快照拿到所有 pid），再与会话的 chromePid 比对 ——
+// 从「N 次 kill 探测」降到「1 次枚举」。
+function isRunningBatch(profileIds) {
+  const out = {};
+  const ids = Array.isArray(profileIds) ? profileIds : [];
+  // 1) 逐个判定（Playwright context 判定 + 缓存的 pid 集合）
+  let needProcScan = false;
+  for (const id of ids) {
+    const s = sessions.get(id);
+    if (!s) { out[id] = false; continue; }
+    if (s.context && typeof s.context.isClosed === 'function') {
+      let closed = false;
+      try { closed = s.context.isClosed(); } catch (e) { closed = false; }
+      if (closed) { out[id] = false; try { sessions.delete(id); } catch (e) {} continue; }
+    }
+    if (!s.chromePid) { out[id] = true; continue; }
+    needProcScan = true;
+    out[id] = true; // 先乐观置位，拿到进程快照后再校正
+  }
+  // 2) 需要时做一次进程枚举，统一校正
+  if (needProcScan) {
+    const alive = new Set();
+    try {
+      for (const p of listChromeProcesses()) alive.add(p.pid);
+    } catch (e) {}
+    for (const id of ids) {
+      if (!out[id]) continue;
+      const s = sessions.get(id);
+      if (!s || !s.chromePid) continue;
+      if (!alive.has(s.chromePid)) {
+        out[id] = false;
+        try { sessions.delete(id); } catch (e) {}
+      }
+    }
+  }
+  return out;
 }
 
 // C20：运行态快照 —— 每个运行中 Profile 的实时信息（UI「运行中」卡片的 uptime/当前页面/页签数/代理）。
@@ -2354,7 +2449,15 @@ function killPid(pid, recursiveTree) {
   try {
     execSync('taskkill ' + flags + ' /PID ' + n + ' 2>nul', { stdio: 'ignore', timeout: 5000 });
     return true;
-  } catch (e) { return false; }
+  } catch (e) {
+    // C245：taskkill 对**已不存在的进程**返回 exit 128（"找不到进程"）。
+    // 这是**幂等成功**（比如主进程被 /T 带走整棵树后，其余 PID 随之消失）。
+    // 旧实现一律记成失败 ⇒ 明明清理干净了，统计却显示失败 ⇒ 日志误报「无残留进程」。
+    if (e && e.status === 128) {
+      try { return !isPidAlive(n); } catch (x) { return true; }
+    }
+    return false;
+  }
 }
 
 // 一次性列举系统全部 chrome.exe 进程（PID + CommandLine）。
@@ -2395,36 +2498,83 @@ function findChromePidsForDir(dir) {
 
 // 强杀「命令行指向孤儿 profile data dir」的 chrome 进程（服务启动清理与定时扫描共用）。
 // 只做一次进程枚举 + Node 侧路径匹配；沙箱/无 powershell 环境 fail-open（枚举为空 → 不杀）。
+// C245：杀掉「不在 sessions 里」的 chrome 进程（孤儿清理）。
+//
+// ⚠ 此函数此前**从未真正执行过任何清理** —— 第一行就 return 了：
+//   `orphanDirs` 是数组（Array.prototype.filter 的结果），却写了 `orphanDirs.size`
+//   （那是 Set 的属性）⇒ `arr.size === undefined` ⇒ `!undefined === true` ⇒ 立即 return。
+//   ⇒ 后端重启后残留的 chrome 一直没被清理：profile 目录锁（SingletonLock）被占、
+//      重新启动失败；界面显示「已停止」而真实浏览器还开着（用户报的「状态不一致」）。
+//   C245 修正为 `.length`，并补上「杀进程树」——此前用 `killPid(pid, false)` 只杀主进程，
+//   渲染器/工具进程会残留，占着目录锁。
+//
+// 语义澄清（为什么杀孤儿是对的，不是误伤）：
+//   sessions 是**内存态**，后端重启后必然清空 ⇒ 所有仍在跑的 chrome 都成了「孤儿」。
+//   它们已无法被本进程接管（没有对应的 Playwright 会话），但仍占着 profile 目录锁
+//   ⇒ 不杀掉就再也起不来同名环境。杀掉 = 让状态与现实重新一致。
+//   真正「用户在用」的会话都在 sessions 里，不会被碰到。
 function killOrphanChromium() {
+  const stats = { scannedDirs: 0, orphanDirs: 0, killedPids: [], failed: 0 };
   try {
     const profilesDir = PROFILES_ROOT; // C46：随 FPB_DATA_DIR 隔离，不再重复硬编码
-    if (!fs.existsSync(profilesDir)) return;
+    if (!fs.existsSync(profilesDir)) return stats;
     let dirs = [];
     try { dirs = fs.readdirSync(profilesDir).filter((d) => { try { return fs.statSync(path.join(profilesDir, d)).isDirectory(); } catch (e) { return false; } }); } catch (e) {}
+    stats.scannedDirs = dirs.length;
     const orphanDirs = dirs.filter((d) => !sessions.has(d)); // 活跃 session 跳过
-    if (!orphanDirs.size) return;
+    // ⚠ C245：数组用 .length，不是 .size（旧代码写 .size ⇒ 恒为 undefined ⇒ 整个函数空转）
+    if (!orphanDirs.length) return stats;
+    stats.orphanDirs = orphanDirs.length;
     // 目录名白名单（STEP 0.5 §2.3）：仅匹配合法 profileId 形态的目录
     const wanted = orphanDirs
       .filter((d) => /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(d))
       .map((d) => path.join(profilesDir, d).toLowerCase());
-    if (!wanted.length) return;
+    if (!wanted.length) return stats;
     const procs = listChromeProcesses();
-    for (const p of procs) {
+    // C245：**先杀主进程**（带 /T 一次带走整棵树），其余 PID 随树一并消失。
+    //
+    // 为什么不能对每个 PID 都调一次 taskkill /T：第一个（主进程）成功后，
+    // 剩下的渲染器/工具进程**已经不存在了**，taskkill 对它们返回 exit 128
+    // （"找不到进程"）⇒ 旧实现把它们全记成"失败"，于是明明清理干净了
+    // 统计却显示 failed=12、killedPids=0 ⇒ 启动日志误报「无残留进程」。
+    //
+    // 判据：命令行里带 --remote-debugging-port 的那个是主进程（我们 spawn 时加的）。
+    const matched = procs.filter((p) => {
       const cl = p.cl.toLowerCase().replace(/\//g, '\\');
-      if (wanted.some((full) => cl.includes(full))) {
+      return wanted.some((full) => cl.includes(full));
+    });
+    const main = matched.find((p) => p.cl.indexOf('--remote-debugging-port') >= 0);
+    const rest = matched.filter((p) => !main || p.pid !== main.pid);
+    if (main) {
+      try {
+        if (killPid(main.pid, true)) {
+          stats.killedPids.push(main.pid);
+          // 树被 /T 带走 ⇒ 其余同 profile 的进程随之消亡（记为已清理，不是失败）
+          stats.killedPids.push(...rest.map((p) => p.pid));
+        } else {
+          stats.failed++;
+        }
+        console.warn('[zombie] 强杀孤儿 chrome 主进程 PID', main.pid, '（含进程树共', matched.length, '个）');
+      } catch (e) { stats.failed++; }
+    } else {
+      // 找不到主进程（老版本启动的浏览器？）⇒ 退回逐个杀，但仍把「进程已不存在」当成功
+      for (const p of matched) {
         try {
-          killPid(p.pid, false);
-          console.warn('[zombie] 强杀孤儿 chrome PID', p.pid);
-        } catch (e) {}
+          if (killPid(p.pid, true)) stats.killedPids.push(p.pid);
+          else stats.failed++;
+        } catch (e) { stats.failed++; }
       }
     }
   } catch (e) {}
+  return stats;
 }
 
 // 服务启动时清理：强杀所有残留 chrome 孤儿进程
 // （防止上次崩溃后遗留的孤儿进程占用内存 / 占用 SingletonLock 导致重启失败）。
+// C245：返回清理统计，供启动日志如实报告「清理了几个残留浏览器」——
+// 此前该函数因 .size 误用而恒为空转，用户看到的却是「已停止」（真实浏览器还开着）。
 function cleanupOrphanedChromium() {
-  killOrphanChromium();
+  return killOrphanChromium();
 }
 
 // 定时僵尸进程扫描：对比活跃 session 数与系统 chrome 进程数，
@@ -2485,7 +2635,7 @@ async function describeCdp(profileId) {
 }
 
 module.exports = {
-  launch, getSession, isRunning, runtimeSnapshots, getPage, close, closeAll, screenshot, navigate,
+  launch, getSession, isRunning, isRunningBatch, pruneDeadSessions, sessionAlive, runtimeSnapshots, getPage, close, closeAll, screenshot, navigate,
   getLastIntegrity, // C217：启动瞬间的体检结论（含 IP 质量）回传前端
   getLastLaunchSummary, // C218：启动摘要（出口 IP/类型/运营商 + 自动对齐项）
   // C220：CDP 接管面 —— describeCdp 供路由回传端点；normalizeCdpPort 供路由校验入参

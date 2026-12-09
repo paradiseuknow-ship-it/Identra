@@ -185,7 +185,11 @@ async function buildNewProfile(input, user) {
 }
 
 router.get('/profiles', (req, res) => {
-  const list = db.getProfiles().map((p) => ({ ...p, running: browserManager.isRunning(p.id), vault: vault.getMaskedSummary(p.id) }));
+  // C245：运行态用**批量判定**（一次进程枚举）而不是逐环境探测 ——
+  // 逐个调 isRunning 会对每个环境做一次进程存活探测，几十个环境 + 5s 轮询下开销明显。
+  const all = db.getProfiles();
+  const runningMap = browserManager.isRunningBatch(all.map((p) => p.id));
+  const list = all.map((p) => ({ ...p, running: !!runningMap[p.id], vault: vault.getMaskedSummary(p.id) }));
   // CAP-O1：列表按身份过滤（模式 A 下恒等于本地用户视角，行为不变）
   res.json(identity.filterByWorkspace(list, req.identityUser));
 });
@@ -1764,8 +1768,21 @@ app.listen(PORT, BIND, () => {
       ` / 绑定=${BIND} / CORS 白名单=${ALLOWED_ORIGINS.length} 条 / 远程JS执行=${EVALUATE_ENABLED ? '⚠️ 开启' : '关闭'}`
   );
   console.log(`[server] 首次运行请先执行: npx playwright install chromium`);
-  // 启动时清理上次崩溃遗留的孤儿 chrome 进程，防止 SingletonLock 冲突 / 内存占用
-  browserManager.cleanupOrphanedChromium();
+  // 启动时清理上次崩溃遗留的孤儿 chrome 进程，防止 SingletonLock 冲突 / 内存占用。
+  // C245：这次清理**真的会执行**了（此前因数组上误用 .size 而恒为空转），
+  // 所以必须如实报告清了多少 —— 后端重启意味着所有会话内存态清零，
+  // 残留的浏览器已无法接管（还占着 profile 目录锁，不杀就再也起不来同名环境）。
+  try {
+    const cl = browserManager.cleanupOrphanedChromium();
+    if (cl && cl.killedPids && cl.killedPids.length) {
+      console.log(`[cleanup] 已强杀 ${cl.killedPids.length} 个残留 chrome 进程`
+        + `（后端重启前的会话已失效；这些进程仍占着 profile 目录锁）`);
+    } else if (cl && cl.orphanDirs) {
+      console.log(`[cleanup] 发现 ${cl.orphanDirs} 个无对应会话的环境目录（无残留进程）`);
+    }
+  } catch (e) {
+    console.warn('[cleanup] 残留浏览器清理失败(忽略):', e && e.message);
+  }
   // 启动定时僵尸进程扫描（默认 5 分钟），强杀非活跃 profile 的残留 chrome 进程
   browserManager.startZombieKiller();
 
