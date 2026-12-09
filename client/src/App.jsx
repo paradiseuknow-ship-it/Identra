@@ -1,7 +1,7 @@
 import React, { useEffect, useState, useCallback, useRef } from 'react';
 import api, { getAuthToken, setAuthToken } from './api';
 import { toastBus } from './lib/toastBus.mjs';
-import { buildWarmupToast, isWarmupRunning, WARMUP_FINAL_STATES } from './lib/warmupToast.mjs';
+import { buildWarmupToast, isWarmupRunning, WARMUP_FINAL_STATES, warmupCardView, WARMUP_TONES } from './lib/warmupToast.mjs';
 import { useEscapeClose } from './lib/useEscapeClose.mjs';
 import ProfileEditor from './components/ProfileEditor';
 import ProxyPanel from './components/ProxyPanel';
@@ -340,8 +340,28 @@ export default function App() {
       setLaunchingAt((m) => ({ ...m, [id]: null }));
     }
   };
+  // C254：停止浏览器后，预热必须**当场**从「进行中」摘下来。
+  // 后端 stop 路由已经调 warmup.onBrowserStopped()（取消 Python 子进程 + 释放端口记录），
+  // 但对子进程的收割是异步的（3s 后才 SIGKILL），所以 stop 返回那一刻 status 可能仍是 running。
+  // 这里立刻读一次真实状态：终态 ⇒ 清掉并停掉轮询；仍在跑 ⇒ 保留记录（卡片按「已中断」显示，
+  // 因为 p.running 已是 false），继续盯到终态收尾。绝不因为「点了停止」就假装预热跑完了。
+  const settleWarmupAfterStop = async (id) => {
+    try {
+      const r = await api.warmup(id);
+      const w = r && r.warmup;
+      if (!w || WARMUP_FINAL_STATES.indexOf(w.status) >= 0) {
+        stopWarmupPoll(id);
+        setWarmupStates((m) => { const n = { ...m }; delete n[id]; return n; });
+        delete probedProfiles.current[id]; // 允许下次重开控制台重新探查（新一轮预热会再跑起来）
+      } else {
+        setWarmupStates((m) => ({ ...m, [id]: w }));
+        pollWarmup(id);
+      }
+    } catch (e) { /* 静默：读不到就沿用上一份状态，卡片仍按「已中断」显示而不是「进行中」 */ }
+  };
+
   const stop = async (id) => {
-    try { await api.stop(id); notify('已停止'); await loadProfiles(); }
+    try { await api.stop(id); notify('已停止'); await loadProfiles(); await settleWarmupAfterStop(id); }
     catch (e) { notify(e.message, false); }
   };
   // C223：手动养一轮 Cookie。这是显式意图 ⇒ 带 force 绕过「环境已成熟」判定，
@@ -966,6 +986,9 @@ function ProfileCard({ p, rt, fmtUptime, onView, onStop, onExportCookies, onLaun
   const launchPhase = waitedSec < 3
     ? '正在建立代理连接并解析出口 IP'
     : (waitedSec < 15 ? '正在拉起浏览器内核' : '代理出口解析较慢，仍在进行（未超时）');
+  // C254：预热回执的文案/配色/是否脉冲，全部由纯函数翻译（可离线守护）。
+  // 传 p.running 是为了咬住「浏览器已停止却仍说进行中」这一症状；launching 期间不判中断。
+  const warmupView = warmupCardView(warmupState, { browserRunning: !!p.running, launching });
   return (
     <div className={`card card-hover p-4 ${p.running ? 'border-emerald-900/40' : ''} ${launching ? 'border-sky-900/50' : ''}`}>
       <div className="flex items-start justify-between">
@@ -988,19 +1011,18 @@ function ProfileCard({ p, rt, fmtUptime, onView, onStop, onExportCookies, onLaun
           <div className="text-slate-400 mt-0.5">{launchPhase}</div>
         </div>
       )}
-      {/* C244：正在跑的预热 —— 页面重开后也要能看到「在跑」与已完成的站点数 */}
-      {warmupState && warmupState.status && (
-        <div className="mt-3 rounded-lg bg-amber-500/[0.07] border border-amber-900/40 px-3 py-2 text-xs">
-          <div className="text-amber-300/90 flex items-center gap-1.5">
-            <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse" />
-            养 Cookie 进行中
-            {warmupState.doneSites != null && warmupState.totalSites != null
-              ? ` · ${warmupState.doneSites}/${warmupState.totalSites} 站`
-              : ''}
+      {/* C244：预热的实时/终态回执；C254：**「进行中」只属于真正在跑的那一轮** ——
+          旧条件是 `warmupState && warmupState.status`，任何一条记录（含已成熟跳过、已完成、
+          已取消）都渲染成呼吸的「养 Cookie 进行中」，于是「已停止 + 进行中」同时出现。 */}
+      {warmupView && (
+        <div className={`mt-3 rounded-lg px-3 py-2 text-xs border ${WARMUP_TONES[warmupView.tone].box}`}>
+          <div className={`flex items-center gap-1.5 ${WARMUP_TONES[warmupView.tone].text}`}>
+            <span className={`w-1.5 h-1.5 rounded-full ${WARMUP_TONES[warmupView.tone].dot} ${warmupView.pulse ? 'animate-pulse' : ''}`} />
+            {warmupView.label}
           </div>
-          {warmupState.tail && warmupState.tail.length > 0 && (
-            <div className="text-slate-400 mt-0.5 truncate">
-              {warmupState.tail[warmupState.tail.length - 1]}
+          {warmupView.detail && (
+            <div className="text-slate-400 mt-0.5 truncate" title={warmupView.detail}>
+              {warmupView.detail}
             </div>
           )}
         </div>
