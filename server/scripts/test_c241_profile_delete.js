@@ -25,13 +25,20 @@ function t(name, fn) {
 }
 
 // ============ A. deleteProfileData 真跑 ============
-t('deleteProfileData: 删掉含 120 文件的 profile 目录并返回 removed=true', () => {
+t('deleteProfileData: 预算足够时删净 profile 目录并返回 removed=true', () => {
   const dir = path.join(TMP, 'profiles', 'p_deltest');
   fs.mkdirSync(dir, { recursive: true });
   for (let i = 0; i < 120; i++) fs.writeFileSync(path.join(dir, 'f' + i + '.dat'), 'x');
-  const r = browserManager.deleteProfileData('p_deltest');
+  // C242：目录会先被改名到回收区（rename 不删文件 ⇒ 不受 safe-delete 门槛约束），
+  // 再在回收区里删；预算足够时一次性删净 ⇒ 原路径与回收区路径都不应残留。
+  const r = browserManager.deleteProfileData('p_deltest', { budget: 200 });
   assert.strictEqual(r.removed, true, '应删除成功');
-  assert.strictEqual(fs.existsSync(dir), false, '目录应已消失');
+  assert.strictEqual(fs.existsSync(dir), false, '原 profile 目录应已消失');
+  const trashRoot = path.join(TMP, '.trash');
+  if (fs.existsSync(trashRoot)) {
+    const left = fs.readdirSync(trashRoot).filter((d) => d.indexOf('p_deltest') === 0);
+    assert.strictEqual(left.length, 0, '回收区里不应残留该环境目录');
+  }
 });
 
 t('deleteProfileData: 目录不存在时幂等（existed=false，不报错）', () => {

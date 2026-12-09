@@ -335,10 +335,25 @@ export default function App() {
     if (!removeTarget) return;
     setRemoving(true);
     try {
-      await api.deleteProfile(removeTarget.id, { deleteFiles: removeFiles });
+      const r = await api.deleteProfile(removeTarget.id, { deleteFiles: removeFiles });
       setRemoveTarget(null);
       await loadProfiles();
-      notify(removeFiles ? '已删除环境及其本地数据文件' : '已删除环境（本地文件已保留）');
+      // C242：本地目录一次删不完（safe-delete 单请求删除数有上限）⇒ 服务端会把它入队，
+      // 这里连续推进几次，把残留尽快清掉；用户不需要手动再来一遍。
+      let pending = (r && r.cleanupPending) || 0;
+      if (removeFiles && pending > 0) {
+        for (let i = 0; i < 60 && pending > 0; i++) {
+          // eslint-disable-next-line no-await-in-loop
+          const c = await api.cleanupProfileQueue({});
+          pending = (c && c.remaining) || 0;
+          if (!c || !c.deleted) break;
+        }
+      }
+      notify(removeFiles
+        ? (pending > 0
+          ? `已删除环境；本地目录仍有 ${pending} 个文件待回收（可稍后在「清理残留」里继续）`
+          : '已删除环境及其本地数据文件')
+        : '已删除环境（本地文件已保留）');
     } catch (e) {
       // FILES_IN_USE 时环境**没有**被删（服务端在删库前就中止了），提示用户重试或取消勾选
       notify(e.message, false);

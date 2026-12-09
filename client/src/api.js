@@ -50,6 +50,8 @@ export const api = {
   // C189：孤儿环境目录（库里没有、盘上残留）——清点只读，清理需 confirm='PURGE_ORPHANS'
   listOrphanProfiles: () => req('GET', '/profiles/orphans'),
   purgeOrphanProfiles: (b) => req('DELETE', '/profiles/orphans', b),
+  // C242：推进「待清理 profile 目录」队列（跨请求增量删除）
+  cleanupProfileQueue: (b) => req('POST', '/profiles/cleanup-queue', b || {}),
   duplicateProfile: (id) => req('POST', '/profiles/' + id + '/duplicate'),
   previewFp: (b) => req('POST', '/profiles/preview-fp', b),
 

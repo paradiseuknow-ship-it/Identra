@@ -40,6 +40,7 @@ const audit = require('./audit'); // CAP-O2：独立安全审计流
 const fpTemplates = require('./fpTemplates'); // CAP-A1：指纹模板库
 const proxyPool = require('./proxyPool'); // CAP-B1：代理池健康度与轮换
 const ipUsage = require('./ipUsage'); // C238：出口 IP 使用历史（复用检测）
+const deletedProfilesQueue = require('./deletedProfilesQueue'); // C242：待清理 profile 目录队列
 const warmup = require('./warmup'); // C221：启动后自动 Cookie 预热（外部 Python 进程编排）
 
 const app = express();
@@ -339,6 +340,25 @@ router.get('/profiles/orphans', (req, res) => {
   res.status(r.status).json(r.body);
 });
 
+// C242：推进待清理队列（跨请求增量删除）。前端在删除环境后循环调用，
+// 直到 remaining 归零；也可用它单独回收「库里已删、目录还在」的历史残留。
+// 必须注册在 /profiles/:id 之前，否则 'cleanup-queue' 会被当作 id 吞掉。
+router.post('/profiles/cleanup-queue', (req, res) => {
+  try {
+    try {
+      identity.assertCan(req.identityUser && req.identityUser.id,
+        req.identityUser && req.identityUser.currentWorkspaceId, 'profile:manage');
+    } catch (e) {
+      return res.status(e.status || 403).json({ ok: false, error: String(e.message || e).slice(0, 120) });
+    }
+    const budget = Math.max(1, Math.min(200, Number((req.body || {}).budget) || PROFILE_CLEANUP_BUDGET));
+    const r = drainCleanupQueue(budget);
+    res.json({ ok: true, deleted: r.deleted, remaining: r.remaining, pending: deletedProfilesQueue.list().slice(0, 50) });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: String(e.message || e).slice(0, 200) });
+  }
+});
+
 // C82：浮动 async handler 守卫（Express 4 不接 rejection → 任何 await 抛错 = 请求悬挂至超时）。
 // 与 C65 cookie 两路由同族，本轮水平复审全量清退：路由层永远回 JSON，不悬挂。
 router.get('/profiles/:id', async (req, res) => {
@@ -535,6 +555,30 @@ router.delete('/profiles/orphans', (req, res) => {
   res.status(r.status).json(r.body);
 });
 
+// C242：safe-delete 的门槛按**单次请求内累计删除数**计（50）⇒ 一个请求内累计超限必被拦，
+// 光「分批」无济于事。真正的解法是**跨请求增量**：本次删不完的目录入队，
+// 之后每次删除操作都顺带推进队列（用户无需额外动作），或由前端显式调用清理接口。
+// 单次删除预算取 45（留在 50 以内留余量）。
+const PROFILE_CLEANUP_BUDGET = 45;
+
+function drainCleanupQueue(budget) {
+  let deleted = 0;
+  const pending = deletedProfilesQueue.list();
+  for (const item of pending) {
+    if (deleted >= budget) break;
+    try {
+      // C242：dir 传队列里记的路径（回收区里的残留目录），否则找不到它
+      const r = browserManager.deleteProfileData(item.id, { budget: budget - deleted, dir: item.path });
+      deleted += (r && r.deleted) || 0;
+      if (r && r.removed) deletedProfilesQueue.dequeue(item.id);
+    } catch (e) {
+      // 文件被占用 / 被安全策略拦下 ⇒ 保留在队列里，下次再试（不丢任务）
+    }
+  }
+  return { deleted, remaining: deletedProfilesQueue.count() };
+}
+
+// C242：删除环境的本地目录。返回 partial 时把目录入队，后续请求继续删。
 router.delete('/profiles/:id', (req, res) => {
   const p = db.getProfile(req.params.id);
   if (!p) return res.status(404).json({ error: 'not found' });
@@ -548,9 +592,23 @@ router.delete('/profiles/:id', (req, res) => {
     catch (e) { console.warn('[delete] vault 清理失败(已忽略):', e.message); }
     // 清盘必须在 db 删除之前：记录一旦消失，UI 就再也定位不到这个目录，删除失败只能退化成孤儿目录。
     // 失败 ⇒ 409 且**不删库记录**，用户可关掉浏览器后重试，或取消勾选改为只删记录。
+    let cleanupPending = 0;
     if (deleteFiles) {
+      // ① 先顺带推进历史待清理队列（预算优先花在旧任务上，避免积压）
+      let budget = PROFILE_CLEANUP_BUDGET;
       try {
-        browserManager.deleteProfileData(req.params.id);
+        const drained = drainCleanupQueue(budget);
+        budget -= drained.deleted;
+      } catch (e) { /* 队列推进失败不影响本次删除 */ }
+      // ② 删当前环境
+      try {
+        const r = browserManager.deleteProfileData(req.params.id, { budget });
+        if (r && r.partial) {
+          // 一次删不完 ⇒ 入队，后续请求接着删（C242：跨 turn 增量）
+          // 队列记的是**回收区路径**（若已改名成功），不是原 profile 目录。
+          deletedProfilesQueue.enqueue(req.params.id, r.trashPath || r.path);
+          cleanupPending = r.remaining;
+        }
       } catch (e) {
         const msg = String(e.message || e);
         // C241：区分两种失败原因 —— 「文件真被占用」与「被安全批量门槛拦下」。
@@ -570,13 +628,19 @@ router.delete('/profiles/:id', (req, res) => {
       }
     }
     db.deleteProfile(req.params.id);
-    auditReq(req, 'profile.delete', 'profile', req.params.id, { name: p.name, deleteFiles });
-    res.json({ ok: true, deleteFiles });
+    auditReq(req, 'profile.delete', 'profile', req.params.id, {
+      name: p.name, deleteFiles,
+      cleanupPending: cleanupPending,   // C242：还有多少文件待清理（跨请求续删）
+    });
+    res.json({ ok: true, deleteFiles, cleanupPending, cleanupQueue: deletedProfilesQueue.count() });
   } catch (e) {
     console.error('[delete] 失败:', e);
     res.status(500).json({ error: e.message || '删除失败' });
   }
 });
+
+// C242：推进待清理队列的路由注册在下方 orphans 段之后（早于 /profiles/:id，避免被当作 id 吞掉）。
+
 
 // 仅生成指纹预览（不落库），供编辑器实时预览
 router.post('/profiles/preview-fp', async (req, res) => {

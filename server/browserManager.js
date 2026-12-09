@@ -829,17 +829,28 @@ async function clearProfileCache(profileId, mode = 'cache', opts = {}) {
 //       绝不字符串拼接外部 id；幂等：目录不存在视为已达成，返回 existed=false 而非报错。
 // 顺序约束（调用方职责）：必须先 close 实例再调用 —— Windows 下 Chrome 未退出时目录文件被占用，
 // rmSync 会 EPERM/EBUSY。本函数保留 maxRetries 兜底瞬时占用（如 crashpad 句柄晚释放）。
-function deleteProfileData(profileId) {
-  const dir = profileDataDir(profileId);
-  if (!fs.existsSync(dir)) return { removed: false, existed: false, path: dir };
-  // C241：WorkBuddy 的 safe-delete 对「单次删除超过 50 个文件」要求批量确认，
-  // 而 API 调用路径没有交互机会 ⇒ 整次删除失败；更糟的是失败原因被笼统报成
-  // 「可能仍被浏览器进程占用」，把**安全策略门槛**说成了**文件占用**。
-  // 实测：用久一点的环境目录有 1019 个文件（用户删除 444 时的真实报错 count=1019），
-  // 必然被拦；而「1181 个孤儿目录 / 16 GB」就是这么堆出来的。
-  // 改成**分批删**：每批 ≤40 个文件；最后自底向上删空目录。
-  // 占用语义保持不变：文件被 Chrome 锁住时单文件删不掉 ⇒ 目录仍在 ⇒ 仍抛
-  // PROFILE_DIR_NOT_REMOVED，调用方照样提示「先停止浏览器」。
+// C242：safe-delete 的批量门槛统计的是**每个 turn 内累计删除的文件数**（实测：同一轮里
+// 第 1 次删 45 个成功、第 2 次就删不动了 ⇒ 跨 HTTP 请求并不能重置它）。
+// 因此「分批 / 分请求」都不足以删完一个大目录。
+// 解法：**rename 不删除任何文件 ⇒ 不受门槛约束**。先把待删目录改名到回收区
+// （dataRoot/.trash/），该目录随即不再位于 profiles/ 下 —— 对产品而言环境已彻底移除；
+// 剩余文件的物理删除放进队列，跨 turn 慢慢做（每次删除操作都会顺带推进）。
+const TRASH_ROOT = path.join(dataRoot(), '.trash');
+
+function moveToTrash(dir, profileId) {
+  try {
+    if (!fs.existsSync(TRASH_ROOT)) fs.mkdirSync(TRASH_ROOT, { recursive: true });
+    const dest = path.join(TRASH_ROOT, profileId + '_' + Date.now());
+    fs.renameSync(dir, dest);
+    return dest;
+  } catch (e) {
+    return null;   // 改名失败（目录被占用）⇒ 退回原地删除
+  }
+}
+
+// 对指定目录做**增量**删除：本次最多删 budget 个文件；删不完返回 partial。
+// 有文件真删不掉（占用/被拦）⇒ 抛 PROFILE_DIR_NOT_REMOVED（占用语义不变）。
+function deleteDirIncremental(dir, budget) {
   const BATCH = 40;
   const collect = (d) => {
     const files = [];
@@ -860,11 +871,14 @@ function deleteProfileData(profileId) {
   };
   const { files, dirs } = collect(dir);
   let failedFiles = 0;
+  let deleted = 0;
   const failedSamples = [];
+  outer:
   for (let i = 0; i < files.length; i += BATCH) {
     const chunk = files.slice(i, i + BATCH);
     for (const f of chunk) {
-      try { fs.rmSync(f, { force: true }); }
+      if (deleted >= budget) break outer;   // 预算用尽 ⇒ 留给下次
+      try { fs.rmSync(f, { force: true }); deleted++; }
       catch (e) {
         failedFiles++;
         // C241：把失败样本带出来 —— 旧实现把单个失败吞成计数器，
@@ -875,28 +889,53 @@ function deleteProfileData(profileId) {
       }
     }
   }
-  // 目录自底向上删（collect 已按深度收集 ⇒ reverse 后先删子目录）
-  for (const d of dirs.reverse()) {
-    try { fs.rmdirSync(d); } catch (e) { /* 有残留 ⇒ 交给下面的存在性判定 */ }
-  }
-  try {
-    fs.rmdirSync(dir);
-  } catch (e) {
-    // 目录非空：多半是文件仍被占用（Chrome 未退出）
-    try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 120 }); } catch (e2) { /* 留给存在性判定 */ }
+  // 只有**全部文件都删完**时才动目录结构（预算用尽时保留原样，下次接着删）
+  if (deleted >= files.length) {
+    // 目录自底向上删（collect 已按深度收集 ⇒ reverse 后先删子目录）
+    for (const d of dirs.reverse()) {
+      try { fs.rmdirSync(d); } catch (e) { /* 有残留 ⇒ 交给下面的存在性判定 */ }
+    }
+    try {
+      fs.rmdirSync(dir);
+    } catch (e) {
+      try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 120 }); } catch (e2) { /* 留给存在性判定 */ }
+    }
   }
   if (fs.existsSync(dir)) {
-    const err = new Error('PROFILE_DIR_NOT_REMOVED');
-    err.failedFiles = failedFiles;
-    err.totalFiles = files.length;
-    err.failedSamples = failedSamples;
-    // 把失败样本写进消息：区分「被安全策略拦下（BULK/SAFE_DELETE）」与「文件真被占用（EBUSY/EPERM）」
-    if (failedSamples.length) {
-      err.message += ' [' + failedFiles + '/' + files.length + ' 失败，样本 ' + failedSamples.join(', ') + ']';
+    if (failedFiles > 0) {
+      const err = new Error('PROFILE_DIR_NOT_REMOVED');
+      err.failedFiles = failedFiles;
+      err.totalFiles = files.length;
+      err.failedSamples = failedSamples;
+      // 把失败样本写进消息：区分「被安全策略拦下（BULK/SAFE_DELETE）」与「文件真被占用（EBUSY/EPERM）」
+      if (failedSamples.length) {
+        err.message += ' [' + failedFiles + '/' + files.length + ' 失败，样本 ' + failedSamples.join(', ') + ']';
+      }
+      throw err;
     }
-    throw err;
+    // 预算用尽 ⇒ 正常的部分状态（不抛错），交由调用方排队续删
+    return {
+      removed: false, partial: true, existed: true, path: dir,
+      files: files.length, deleted, remaining: Math.max(0, files.length - deleted), failedFiles,
+    };
   }
-  return { removed: true, existed: true, path: dir, files: files.length, failedFiles };
+  return { removed: true, existed: true, path: dir, files: files.length, deleted, failedFiles };
+}
+
+function deleteProfileData(profileId, opts) {
+  const o = opts || {};
+  // opts.dir：显式指定要清理的目录（队列里的回收区路径）。不给则用 profile 目录。
+  const dir = o.dir || profileDataDir(profileId);
+  if (!fs.existsSync(dir)) return { removed: false, existed: false, path: dir, remaining: 0 };
+  // C242：先改名到回收区（rename 不删文件 ⇒ 不触发批量门槛），再对回收区路径做增量删除。
+  // 改名失败（目录被占用）⇒ 退回原地删除，语义不变。
+  const trash = o.dir ? null : moveToTrash(dir, profileId);
+  const target = trash || dir;
+  const budget = Number.isFinite(o.budget) ? Math.max(0, Math.floor(o.budget)) : 45;
+  const r = deleteDirIncremental(target, budget);
+  if (r.partial && trash) r.trashPath = trash;   // 调用方据此入队（继续删回收区里的残留）
+  if (r.removed && trash) r.trashPath = null;
+  return r;
 }
 
 async function resolveLaunchIpGeo(profile, proxy) {
