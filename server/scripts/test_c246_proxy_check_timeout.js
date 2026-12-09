@@ -19,6 +19,8 @@ const path = require('path');
 
 const ROOT = path.join(__dirname, '..', '..');
 const pc = require('../proxyChecker');
+// C94：显式安全端口（禁用裸随机端口 —— 动态端口可能落在 Chrome 黑名单内 ⇒ 概率性假红）
+const { listenSafe } = require('./lib_safe_port');
 
 const results = [];
 function t(name, fn) {
@@ -125,7 +127,7 @@ t('A6 启动路径的 30s 预算口径不变（不动既有排障语义）', () 
     const net = require('net');
     // 起一个只接受连接、但永不回应的服务器
     const srv = net.createServer((s) => { /* 故意不回应 */ });
-    await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+    await listenSafe(srv, '127.0.0.1');
     const port = srv.address().port;
     const sock = net.connect(port, '127.0.0.1');
     await new Promise((r) => sock.once('connect', r));

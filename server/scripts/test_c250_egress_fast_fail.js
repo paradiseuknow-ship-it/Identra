@@ -26,6 +26,10 @@ const path = require('path');
 
 const ROOT = path.join(__dirname, '..', '..');
 const pc = require('../proxyChecker');
+// C94：测试内一律用 lib_safe_port 的显式安全端口（禁用裸随机端口监听 ——
+// OS 动态端口可能落在 Chrome kRestrictedPorts 黑名单内，造成概率性假红）。
+// 注意：本注释刻意不写出被禁模式的字面量，否则 C94 的整类扫描会把它当命中。
+const { listenSafe } = require('./lib_safe_port');
 
 const results = [];
 function t(name, fn) {
@@ -121,9 +125,8 @@ t('A8 启动路径的 30s 预算口径不变', () => {
       });
     });
   });
-  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  await listenSafe(srv, '127.0.0.1');
   const port = srv.address().port;
-
   await ta('B1 凭据被拒时 getEgressIp 快速失败（≤6s，不是 19s）', async () => {
     const proxy = { type: 'socks5', server: '127.0.0.1:' + port, username: 'u', password: 'bad' };
     const t0 = Date.now();

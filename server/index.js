@@ -390,6 +390,11 @@ router.post('/profiles/cleanup-queue', (req, res) => {
     }
     const budget = Math.max(1, Math.min(200, Number((req.body || {}).budget) || PROFILE_CLEANUP_BUDGET));
     const r = drainCleanupQueue(budget);
+    // C250：这是**真删本地文件**的 mutation ⇒ 必须有审计（此前零审计，C83 守护对账失败）。
+    // 审计要素：删了多少个目录 / 还剩多少目录 / 真实残留文件数（供事后追责与复盘）。
+    auditReq(req, 'profile.cleanup_queue', 'profile', null, {
+      budget, deleted: r.deleted, remaining: r.remaining, pendingFiles: r.pendingFiles,
+    });
     // C247：pendingFiles = 真实残留文件数（remaining 是「还有几个目录没清完」，
     // 两者语义不同，前端要报的是文件数）。
     res.json({

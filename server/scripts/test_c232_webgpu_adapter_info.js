@@ -22,6 +22,8 @@ const http = require('http');
 const { chromium } = require('playwright');
 const { buildInjectionScript } = require('../fp/inject');
 const { generateFingerprint } = require('../fp/generate');
+// C94：显式安全端口（禁用裸随机端口 —— 动态端口可能落在 Chrome 黑名单内 ⇒ 概率性假红）
+const { listenSafe } = require('./lib_safe_port');
 
 let pass = 0, fail = 0, skip = 0;
 const failures = [];
@@ -71,7 +73,8 @@ function mkFp() {
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
     res.end('<!doctype html><meta charset="utf-8"><title>c232</title><body>probe</body>');
   });
-  const port = await new Promise((r) => srv.listen(0, '127.0.0.1', () => r(srv.address().port)));
+  await listenSafe(srv, '127.0.0.1');
+  const port = srv.address().port;
 
   let browser = null;
   for (const opts of [

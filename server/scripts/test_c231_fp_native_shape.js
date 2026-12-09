@@ -25,6 +25,8 @@ const http = require('http');
 const { chromium } = require('playwright');
 const { buildInjectionScript } = require('../fp/inject');
 const { generateFingerprint } = require('../fp/generate');
+// C94：显式安全端口（禁用裸随机端口 —— 动态端口可能落在 Chrome 黑名单内 ⇒ 概率性假红）
+const { listenSafe } = require('./lib_safe_port');
 
 let pass = 0, fail = 0;
 const failures = [];
@@ -78,7 +80,7 @@ const NATIVE_HEV_ALL = 'architecture,bitness,brands,fullVersionList,mobile,model
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
     res.end('<!doctype html><meta charset=utf-8><title>c231</title><body>c231</body>');
   });
-  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  await listenSafe(server, '127.0.0.1');
   const port = server.address().port;
 
   const browser = await chromium.launch({ headless: true });
