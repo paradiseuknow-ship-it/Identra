@@ -105,13 +105,29 @@ function httpGetOverSocket(socket, host, path, timeoutMs = 15000) {
 
 // 建立到目标主机的 TLS 隧道（在已有 socket 上）。
 // C58：握手失败时同时销毁底层 socket，避免半开连接悬挂泄漏。
-function tlsOver(socket, servername) {
+// 在已建立的 socket（TCP 或 TLS）上建立 TLS 隧道。
+// C246：此前**完全没有超时** —— TLS 握手在「代理接受 TCP 但不回应握手」时会**无限挂起**，
+// 把整段出口探测（乃至界面的「检测」按钮）永久卡死，且 C228 的预算约束不到它
+//（预算只在**尝试之间**检查，不覆盖进行中的握手）。
+// 现在给握手本身设上限：超时即销毁底层 socket 并失败。
+function tlsOver(socket, servername, timeoutMs = 8000) {
   return new Promise((resolve, reject) => {
+    let settled = false;
+    const done = (fn, arg) => {
+      if (settled) return;
+      settled = true;
+      fn(arg);
+    };
+    const timer = setTimeout(() => {
+      done(reject, new Error('tls handshake timeout'));
+      destroyQuietly(socket);
+    }, timeoutMs);
     const tlsSock = tls.connect({ socket, servername }, () => {
+      clearTimeout(timer);
       tlsSock.removeListener('error', reject);
-      resolve(tlsSock);
+      done(resolve, tlsSock);
     });
-    tlsSock.once('error', (e) => { destroyQuietly(socket); reject(e); });
+    tlsSock.once('error', (e) => { clearTimeout(timer); destroyQuietly(socket); done(reject, e); });
   });
 }
 
@@ -151,7 +167,8 @@ async function fetchEgressIpViaProxy(proxy, opts) {
           timeout: perStrategyMs,
         });
         socksSock = info.socket;
-        tlsSock = s.useTls ? await tlsOver(info.socket, IPIFY.host) : null;
+        // C246：握手超时跟随本次策略的预算（否则默认 8s 会超出剩余预算）
+        tlsSock = s.useTls ? await tlsOver(info.socket, IPIFY.host, perStrategyMs) : null;
         const sock = tlsSock || info.socket;
         return await httpGetOverSocket(sock, IPIFY.host, IPIFY.path, perStrategyMs);
       }
@@ -166,7 +183,7 @@ async function fetchEgressIpViaProxy(proxy, opts) {
       });
       conn.write(`CONNECT ${IPIFY.host}:${s.port} HTTP/1.1\r\nHost: ${IPIFY.host}\r\n${authHeader}\r\n`);
       await waitForConnect(conn, /HTTP\/1\.[01] 200/, perStrategyMs);
-      tlsSock = s.useTls ? await tlsOver(conn, IPIFY.host) : null;
+      tlsSock = s.useTls ? await tlsOver(conn, IPIFY.host, perStrategyMs) : null;
       return await httpGetOverSocket(tlsSock || conn, IPIFY.host, IPIFY.path, perStrategyMs);
     } catch (e) {
       lastErr = e;
@@ -216,7 +233,8 @@ async function fetchEgressIpDirect() {
 // 关键：配置了代理时，必须基于【代理的出口 IP】，否则会拿到本机直连真实 IP，
 // 导致"基于 IP"的时区/语言/地理位置与本机所在地对齐，而非代理所在地。
 // 因此：有代理时【绝不回退直连】——代理解析失败就报错，而不是退而取本机 IP。
-async function getEgressIp(proxy) {
+async function getEgressIp(proxy, opts) {
+  const o = opts || {};
   if (!proxy) {
     // 无代理：直连取本机出口
     let lastErr;
@@ -236,10 +254,14 @@ async function getEgressIp(proxy) {
   // 有代理：自动尝试 socks5→http（或 http→socks5），只走代理，绝不回退直连。
   // C228：整段探测有**总预算**（默认 30s，FPB_EGRESS_BUDGET_MS 可调）。代理半死时
   // 宁可快速失败并说清每种协议各自的失败原因，也不要让用户在「启动中」干等两分钟。
+  // C246：预算可由调用方指定（opts.budgetMs）—— 界面「检测」用更短的预算。
   const preferred = (proxy.type || 'http').toLowerCase();
   const order = preferred === 'socks5' ? ['socks5', 'http'] : ['http', 'socks5'];
   const startedAt = Date.now();
-  const deadline = startedAt + egressBudgetMs();
+  const totalBudget = Number.isFinite(o.budgetMs) && o.budgetMs >= 3000
+    ? o.budgetMs
+    : egressBudgetMs();
+  const deadline = startedAt + totalBudget;
   const attempts = [];
   let lastErr = null;
   for (const type of order) {
@@ -268,28 +290,49 @@ async function getEgressIp(proxy) {
   const budgetErr = new Error('代理出口不可达（' + attempts.length + ' 次尝试 / ' + (spent / 1000).toFixed(1) + 's）：' + detail +
     (lastErr && lastErr.message ? '；最后错误 ' + lastErr.message : ''));
   budgetErr.attempts = attempts;
-  budgetErr.budgetMs = egressBudgetMs();
+  budgetErr.budgetMs = totalBudget;
   throw budgetErr;
 }
 
 // 出口 IP + 地理位置（时区/语言/经纬度），供"基于 IP"指纹使用。稳定、不依赖再起浏览器。
 async function getProxyEgressGeo(proxy) {
-  const ip = await getEgressIp(proxy);
-  const geo = await lookupIp(ip);
+  const ip = await getEgressIp(proxy);  const geo = await lookupIp(ip);
   if (geo) geo.ip = ip;
   return { ip, geo };
 }
 
+// 界面「检测」专用的预算（默认 12s，FPB_PROXY_CHECK_BUDGET_MS 可调）。
+// 为什么比启动探测（30s）短：检测是**用户主动点一下**的即时反馈，不是启动流程；
+// 实测旧实现（两次 getEgressIp 各 30s 预算）要 **40.3s** 才返回 —— 按钮转 40 秒，
+// 用户完全无法区分「代理坏了」和「产品卡了」。
+const PROXY_CHECK_BUDGET_MS = 12 * 1000;
+function proxyCheckBudgetMs() {
+  const v = Number(process.env.FPB_PROXY_CHECK_BUDGET_MS);
+  return Number.isFinite(v) && v >= 3000 ? v : PROXY_CHECK_BUDGET_MS;
+}
+
 // 自动识别代理实际可用协议。很多端口同时监听 HTTP/SOCKS5，但 SOCKS5 TCP 转发可能不可用，
 // 而 HTTP CONNECT 可用（或相反）。先按用户选的类型试，失败再试另一种。
-async function detectProxyProtocol(proxy) {
+//
+// C246：两种协议此前**各自跑一份完整预算**（detectProxyProtocol → getEgressIp ×2，
+// 每次 30s）⇒ 最长 60s。现在两轮**共享同一个总预算**（opts.budgetMs），
+// 启动路径仍用 30s（不影响既有排障口径），界面检测用 12s。
+async function detectProxyProtocol(proxy, opts) {
+  const o = opts || {};
   const preferred = (proxy.type || 'http').toLowerCase();
   const fallback = preferred === 'socks5' ? 'http' : 'socks5';
   const types = [preferred, fallback];
+  const totalBudget = Number.isFinite(o.budgetMs) && o.budgetMs >= 3000
+    ? o.budgetMs
+    : egressBudgetMs();
+  const deadline = Date.now() + totalBudget;
   let lastErr = null;
   for (const type of types) {
+    const remain = deadline - Date.now();
+    // 剩余预算不足以再跑一次完整尝试 ⇒ 停止（而不是又开一份新预算）
+    if (remain < EGRESS_MIN_ATTEMPT_MS) break;
     try {
-      const ip = await getEgressIp({ ...proxy, type });
+      const ip = await getEgressIp({ ...proxy, type }, { budgetMs: remain });
       if (ip) return { type, ip, error: null };
     } catch (e) {
       lastErr = e;
@@ -299,11 +342,14 @@ async function detectProxyProtocol(proxy) {
 }
 
 // 通过代理检测出口 IP，并查询地理位置/时区/语言。
-async function checkProxyGeo(proxy) {
+// C246：界面检测用**短预算**（默认 12s，FPB_PROXY_CHECK_BUDGET_MS 可调）——
+// 旧实现两份 30s 预算相加，实测要 40.3s 才返回。
+async function checkProxyGeo(proxy, opts) {
   const t0 = Date.now();
   const preferred = (proxy.type || 'http').toLowerCase();
+  const budgetMs = (opts && opts.budgetMs) || proxyCheckBudgetMs();
   try {
-    const { type: detectedType, ip } = await detectProxyProtocol(proxy);
+    const { type: detectedType, ip } = await detectProxyProtocol(proxy, { budgetMs });
     const geo = await lookupIp(ip);
     if (geo) geo.ip = ip;
     return { ok: true, ip, detectedType: detectedType !== preferred ? detectedType : undefined, latencyMs: Date.now() - t0, error: null, geo };
@@ -313,11 +359,12 @@ async function checkProxyGeo(proxy) {
 }
 
 // 仅检测连通性（IP 探测）
-async function checkProxy(proxy) {
+async function checkProxy(proxy, opts) {
   const t0 = Date.now();
   const preferred = (proxy.type || 'http').toLowerCase();
+  const budgetMs = (opts && opts.budgetMs) || proxyCheckBudgetMs();
   try {
-    const { type: detectedType, ip } = await detectProxyProtocol(proxy);
+    const { type: detectedType, ip } = await detectProxyProtocol(proxy, { budgetMs });
     return { ok: true, ip, detectedType: detectedType !== preferred ? detectedType : undefined, latencyMs: Date.now() - t0, error: null };
   } catch (e) {
     return { ok: false, ip: null, latencyMs: Date.now() - t0, error: String(e.message || e).slice(0, 200) };
@@ -339,7 +386,7 @@ async function quickEgress(parts, type) {
       timeout: TIMEOUT,
     });
     try {
-      const sock = await tlsOver(info.socket, IPIFY.host);
+      const sock = await tlsOver(info.socket, IPIFY.host, TIMEOUT);
       const body = await httpGetOverSocket(sock, IPIFY.host, IPIFY.path, TIMEOUT);
       return JSON.parse(body).ip;
     } catch (e) { destroyQuietly(info.socket); throw e; }
@@ -355,7 +402,7 @@ async function quickEgress(parts, type) {
     }
     conn.write(`CONNECT ${IPIFY.host}:${IPIFY.port} HTTP/1.1\r\nHost: ${IPIFY.host}\r\n${auth}\r\n`);
     await waitForConnect(conn, /HTTP\/1\.[01] 200/, TIMEOUT);
-    const sock = await tlsOver(conn, IPIFY.host);
+    const sock = await tlsOver(conn, IPIFY.host, TIMEOUT);
     const body = await httpGetOverSocket(sock, IPIFY.host, IPIFY.path, TIMEOUT);
     return JSON.parse(body).ip;
   } catch (e) { destroyQuietly(conn); throw e; }
@@ -375,4 +422,4 @@ async function resolveProxyType(proxy) {
   return preferred; // 都连不通则沿用用户所选
 }
 
-module.exports = { checkProxy, checkProxyGeo, getEgressIp, getProxyEgressGeo, resolveProxyType, waitForConnect, socksProxyInfo, egressBudgetMs };
+module.exports = { checkProxy, checkProxyGeo, getEgressIp, getProxyEgressGeo, resolveProxyType, waitForConnect, socksProxyInfo, egressBudgetMs, proxyCheckBudgetMs, detectProxyProtocol, tlsOver };

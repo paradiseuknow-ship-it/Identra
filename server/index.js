@@ -33,7 +33,7 @@ const engineInfo = require('./engineInfo'); // C194：内核版本检测 / 定�
 const { runIntegrityCheck } = require('./integrity');
 const { runWorkflow } = require('./automation/engine');
 const { registrationTemplate, checkoutTemplate } = require('./automation/templates');
-const { checkProxy, checkProxyGeo } = require('./proxyChecker');
+const { checkProxy, checkProxyGeo, proxyCheckBudgetMs } = require('./proxyChecker');
 const { requireAuth, assertStartupSecurity } = require('./auth');
 const identity = require('./identity'); // CAP-O1：User/Workspace/RBAC 身份层（叠加于机器级边界之上）
 const audit = require('./audit'); // CAP-O2：独立安全审计流
@@ -43,6 +43,27 @@ const ipUsage = require('./ipUsage'); // C238：出口 IP 使用历史（复用�
 const emulationHelper = require('./emulationHelper'); // C243：外部脚本 attach + 时区自设片段
 const deletedProfilesQueue = require('./deletedProfilesQueue'); // C242：待清理 profile 目录队列
 const warmup = require('./warmup'); // C221：启动后自动 Cookie 预热（外部 Python 进程编排）
+
+// C246：给「代理检测」这类**用户主动点击**的动作加兜底超时。
+// 为什么需要：底层探测已有 12s 预算，但 socket 层若出现「已连接但永不回应」的极端情况
+// （如 TLS 握手挂起），理论上仍可能超出预算 ⇒ 请求悬挂 ⇒ 界面按钮无限转圈。
+// 这里在路由层再加一道硬闸：**无论如何必须在 timeoutMs 内响应**，并如实说明是超时。
+// 逃生阀：FPB_PROXY_CHECK_TIMEOUT_MS 可调；设 0 关闭（不建议）。
+function withTimeout(promise, timeoutMs, label) {
+  const ms = Number(timeoutMs);
+  if (!Number.isFinite(ms) || ms <= 0) return promise;
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      const e = new Error((label || '操作') + '超时（超过 ' + (ms / 1000).toFixed(0) + 's），已中止');
+      e.code = 'PROXY_CHECK_TIMEOUT';
+      reject(e);
+    }, ms);
+    promise.then(
+      (v) => { clearTimeout(timer); resolve(v); },
+      (e) => { clearTimeout(timer); reject(e); }
+    );
+  });
+}
 
 const app = express();
 const PORT = process.env.PORT || 8787;
@@ -873,7 +894,10 @@ proxyRouter.post('/proxies/:id/check', async (req, res) => {
   if (!p) return res.status(404).json({ error: 'not found' });
   if (!guardResource(res, req.identityUser, p, 'profile:use')) return;
   try {
-    const result = await checkProxy(p);
+    const result = await withTimeout(
+      checkProxy(p, { budgetMs: proxyCheckBudgetMs() }),
+      Number(process.env.FPB_PROXY_CHECK_TIMEOUT_MS) || 20 * 1000, '代理检测'
+    );
     proxyPool.recordCheck(p, result); // CAP-B1：健康档案（滑动窗口 + 连续计数）
     db.saveProxies(list);
     // C238：这个出口 IP 之前被哪个环境用过、哪天用的。**只查不写**——检测是观测不是使用，
@@ -929,7 +953,10 @@ proxyRouter.post('/proxies/:id/check-geo', async (req, res) => {
     const p = db.getProxies().find((x) => x.id === req.params.id);
     if (!p) return res.status(404).json({ error: 'not found' });
     if (!guardResource(res, req.identityUser, p, 'profile:use')) return;
-    const result = await checkProxyGeo(p);
+    const result = await withTimeout(
+      checkProxyGeo(p, { budgetMs: proxyCheckBudgetMs() }),
+      Number(process.env.FPB_PROXY_CHECK_TIMEOUT_MS) || 20 * 1000, '代理 Geo 检测'
+    );
     // C238：Geo 检测同样带出复用信息（用户在这条路径上也会看到「这 IP 用过没有」）
     const ipUsageInfo = result && result.ip
       ? ipUsage.lookup(result.ip, { workspaceId: req.identityUser ? req.identityUser.currentWorkspaceId : '' })
@@ -939,9 +966,15 @@ proxyRouter.post('/proxies/:id/check-geo', async (req, res) => {
     res.status(e.status || 500).json({ ok: false, error: String(e.message || e).slice(0, 200) });
   }
 });
+
 proxyRouter.post('/proxies/check-inline', async (req, res) => {
   try {
-    const result = await checkProxy(req.body || {});
+    // C246：短预算（默认 12s）+ 路由层兜底超时（默认 20s）⇒ 检测按钮不会无限转圈。
+    const checkTimeout = Number(process.env.FPB_PROXY_CHECK_TIMEOUT_MS) || 20 * 1000;
+    const result = await withTimeout(
+      checkProxy(req.body || {}, { budgetMs: proxyCheckBudgetMs() }),
+      checkTimeout, '代理检测'
+    );
     // C238：内联代理（未入代理库）也要能查出「这个 IP 之前用过没有」。
     // body.profileId 是当前正在编辑的环境 ⇒ 排除它自己（别提示它自己用过）。
     const ipUsageInfo = result && result.ip
@@ -952,7 +985,12 @@ proxyRouter.post('/proxies/check-inline', async (req, res) => {
       : null;
     res.json({ ...result, ipUsage: ipUsageInfo });
   } catch (e) {
-    res.status(500).json({ ok: false, error: String(e.message || e).slice(0, 200) });
+    const isTimeout = e && e.code === 'PROXY_CHECK_TIMEOUT';
+    res.status(200).json({
+      ok: false, ip: null, latencyMs: null,
+      error: String((e && e.message) || e).slice(0, 200),
+      timedOut: !!isTimeout,
+    });
   }
 });
 

@@ -13,15 +13,40 @@ export function setAuthToken(t) {
   } catch (e) { /* localStorage 不可用时静默（会话退化为单次内存态） */ }
 }
 
-async function req(method, url, body) {
-  const opts = { method, headers: {} };
-  const token = getAuthToken();
-  if (token) opts.headers['Authorization'] = 'Bearer ' + token;
-  if (body !== undefined) {
-    opts.headers['Content-Type'] = 'application/json';
-    opts.body = JSON.stringify(body);
+// C246：可选超时。fetch 默认**永不超时** ⇒ 代理检测这类「可能长时间无响应」的调用
+// 会让界面按钮无限转圈（用户只能刷新页面）。
+// 用 AbortController 实现：到点主动 abort，并抛出可读错误（前端据此提示「检测超时」）。
+async function req(method, url, body, opts) {
+  const o = opts || {};
+  const timeoutMs = Number(o.timeoutMs) || 0;
+  let controller = null;
+  let timer = null;
+  if (timeoutMs > 0 && typeof AbortController !== 'undefined') {
+    controller = new AbortController();
+    timer = setTimeout(() => { try { controller.abort(); } catch (e) {} }, timeoutMs);
   }
-  const res = await fetch(BASE + url, opts);
+  const opts2 = { method, headers: {} };
+  if (controller) opts2.signal = controller.signal;
+  const token = getAuthToken();
+  if (token) opts2.headers['Authorization'] = 'Bearer ' + token;
+  if (body !== undefined) {
+    opts2.headers['Content-Type'] = 'application/json';
+    opts2.body = JSON.stringify(body);
+  }
+  let res;
+  try {
+    res = await fetch(BASE + url, opts2);
+  } catch (e) {
+    if (timer) clearTimeout(timer);
+    // abort 引起的失败要报「超时」而不是「Failed to fetch」
+    if (e && (e.name === 'AbortError' || /abort/i.test(String(e.message || '')))) {
+      const err = new Error('请求超时（超过 ' + Math.round(timeoutMs / 1000) + 's），服务端可能仍在处理');
+      err.code = 'TIMEOUT';
+      throw err;
+    }
+    throw e;
+  }
+  if (timer) clearTimeout(timer);
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     // C189：服务端对可解释失败会同时给机器码（error）与人话说明（detail），
@@ -60,9 +85,11 @@ export const api = {
   createProxy: (b) => req('POST', '/proxies', b),
   updateProxy: (id, b) => req('PUT', '/proxies/' + id, b),
   deleteProxy: (id) => req('DELETE', '/proxies/' + id),
-  checkProxy: (id) => req('POST', '/proxies/' + id + '/check'),
-  checkProxyGeo: (id) => req('POST', '/proxies/' + id + '/check-geo'),
-  checkInlineProxy: (b) => req('POST', '/proxies/check-inline', b),
+  // C246：代理检测加前端超时（服务端也有 12s 预算 + 20s 兜底，这里再兜一层，
+  // 保证按钮不会无限转圈 —— 服务端重启/网络异常时 fetch 可能既不成功也不失败）。
+  checkProxy: (id) => req('POST', '/proxies/' + id + '/check', undefined, { timeoutMs: 30000 }),
+  checkProxyGeo: (id) => req('POST', '/proxies/' + id + '/check-geo', undefined, { timeoutMs: 30000 }),
+  checkInlineProxy: (b) => req('POST', '/proxies/check-inline', b, { timeoutMs: 30000 }),
   proxyHealth: () => req('GET', '/proxies/health'),
   rotateProfileProxy: (profileId) => req('POST', '/proxies/rotate', { profileId }),
 
