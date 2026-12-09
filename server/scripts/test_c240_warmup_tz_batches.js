@@ -36,6 +36,29 @@ p2 = S.pick_sites(pool, 3)
 assert len(p2) == 3, 'pick_sites default len=%d' % len(p2)
 p3 = S.pick_sites(pool, 3, exclude={s.url for s in pool})
 assert p3 == [], 'exclude-all should yield empty, got %d' % len(p3)
+
+# ★ 结构断言：批次循环的缩进必须正确。
+# C240 事故：把「逐站浏览」的 for 少缩进了一层 ⇒ for 落在 while True **外面**，
+# 于是 while 只选站不跑站（毫秒级空转 5000 万轮），而 break 落在 for 内部。
+# 语法完全合法（ast.parse 通过），只有结构断言能抓住。
+import ast
+tree = ast.parse(open('main.py', encoding='utf-8').read())
+whiles = [n for n in ast.walk(tree)
+          if isinstance(n, ast.While) and isinstance(n.test, ast.Constant) and n.test.value is True]
+assert whiles, '未找到 while True 批次循环'
+w = whiles[-1]
+fors = [st for st in w.body if isinstance(st, ast.For)]
+assert fors, 'for 循环不在 while True 体内（缩进错位）'
+calls = [n.func.attr for n in ast.walk(fors[0])
+         if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)]
+assert 'browse_site' in calls, 'browse_site 不在批次 for 循环内'
+br = [st for st in w.body
+      if isinstance(st, ast.Assign) and any(getattr(t, 'id', None) == 'batches_run' for t in st.targets)]
+assert br, 'batches_run 赋值不在 while 体内'
+# 护栏：本批 0 成功即停 + 累计站点数封顶
+body_src = open('main.py', encoding='utf-8').read()
+assert '本批 0 站成功' in body_src, '缺少「本批 0 站成功即停」护栏'
+assert '累计访问站点数已达上限' in body_src, '缺少累计站点数封顶护栏'
 print('PY_OK')
 `;
 

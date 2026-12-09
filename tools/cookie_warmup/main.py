@@ -371,26 +371,36 @@ def main() -> int:
                     if country != str(want_country).upper():
                         print(f"  注：{want_country} 未配置站点池，已回退 GLOBAL")
 
-                # ---------- 4. 逐站浏览（本批） ----------
-                for idx, site in enumerate(chosen, 1):
-                    print(f"\n(第{batch}批 {idx}/{len(chosen)}) {site.name} → {site.url}")
-                    t1 = time.time()
-                    try:
-                        outcome = warmup.browse_site(page, ctx, site)
-                    except Exception as e:  # noqa: BLE001 —— 双保险：任何意外都只影响本单
-                        outcome = warmup.SiteOutcome(name=site.name, url=site.url, group=site.group,
-                                                     ok=False, reason=f"未预期异常: {type(e).__name__}: {e}")
-                    outcomes.append(outcome)
-                    visited_urls.add(site.url)
-                    _print_row(outcome)
-                    if args.shot and outcome.ok:
+                    # ---------- 4. 逐站浏览（本批） ----------
+                    for idx, site in enumerate(chosen, 1):
+                        print(f"\n(第{batch}批 {idx}/{len(chosen)}) {site.name} → {site.url}")
+                        t1 = time.time()
                         try:
-                            path = os.path.join(cfg.LOG_DIR, f"shot_{idx:02d}_{int(t1)}.png")
-                            page.screenshot(path=path)
-                            print(f"           截图 {os.path.basename(path)}")
-                        except Exception:
-                            pass
+                            outcome = warmup.browse_site(page, ctx, site)
+                        except Exception as e:  # noqa: BLE001 —— 双保险：任何意外都只影响本单
+                            outcome = warmup.SiteOutcome(name=site.name, url=site.url, group=site.group,
+                                                         ok=False, reason=f"未预期异常: {type(e).__name__}: {e}")
+                        outcomes.append(outcome)
+                        visited_urls.add(site.url)
+                        _print_row(outcome)
+                        if args.shot and outcome.ok:
+                            try:
+                                path = os.path.join(cfg.LOG_DIR, f"shot_{idx:02d}_{int(t1)}.png")
+                                page.screenshot(path=path)
+                                print(f"           截图 {os.path.basename(path)}")
+                            except Exception:
+                                pass
                     batches_run = batch
+
+                    # 护栏①：本批一个站都没成功（代理不可达 / 全部秒失败）⇒ 立即停。
+                    # 没有产出时继续续跑只是白烧代理流量（且曾在缩进写错时表现为疯狂空转）。
+                    if not any(o.ok for o in outcomes[-len(chosen):] if o):
+                        print("  → 本批 0 站成功（代理不可达或全部失败）⇒ 停止续跑")
+                        break
+                    # 护栏②：累计访问站点数封顶（防止任何异常情况下的无限访问）。
+                    if len(visited_urls) >= 12:
+                        print("  → 累计访问站点数已达上限（12）⇒ 停止续跑")
+                        break
 
                     if batch >= max_batches:
                         break
