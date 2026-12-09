@@ -74,8 +74,8 @@ function startHttpShim(upstream, options = {}) {
     // C252：客户端 socket（以及 req 自身）的 'error' 必须**在本函数第一行**挂上。
     // 旧实现直到 connectUpstream 成功之后才挂 —— 而在 await ＋ 最多 3 次退避重试
     // 期间（死上游恰是本 shim 的目标场景）浏览器取消请求会让 socket 收到
-    // ECONNRESET，无人监听 ⇒ 未捕获 'error' ⇒ **整个进程崩**（C64 l1 子进程
-    // exit=1 无输出、后端跑 15m 后静默 exit 1 且日志无堆栈，同一根因）。
+    // ECONNRESET，无人监听 ⇒ 未捕获 'error' ⇒ **整个进程崩**（实证：C64 l1 子进程
+    // exit=1 且无 CHILD_RESULT，栈为 `read ECONNRESET at TCP.onStreamRead`）。
     let aborted = false;
     clientSocket.on('error', () => { aborted = true; });
     req.on('error', () => { aborted = true; });
@@ -133,8 +133,12 @@ function startHttpShim(upstream, options = {}) {
     // 旧实现直到隧道建立成功（原 160 行）才挂，而在 connectUpstream 的 await
     // ＋ 最多 3 次退避重试期间（死上游正是本 shim 的目标场景）浏览器取消/关 tab
     // 会让 clientSocket 收到 ECONNRESET，无人监听 ⇒ 未捕获 'error' ⇒ **整个后端
-    // 进程崩**（实证：C64 l1 子进程 exit=1 无 CHILD_RESULT；后端运行 15m22s 后
-    // 静默 exit 1 且日志无任何堆栈）。
+    // 进程崩**（实证：C64 l1 子进程 exit=1 且无 CHILD_RESULT，栈为
+    // `read ECONNRESET at TCP.onStreamRead`）。
+    // ★ 归因更正（勿重复踩）：曾把「后端跑 15m22s 后静默 exit 1」也算作本缺陷，
+    //   已核实**不成立** —— 那是回归套件 test_step11..16 用 spawn 起 server/index.js
+    //   抢占同一端口时的清理动作把旧实例杀掉（无栈符合「被杀」而非「崩溃」）。
+    //   本缺陷的证据只有 C64 那条崩溃栈。
     let aborted = false;
     clientSocket.on('error', () => { aborted = true; });
 

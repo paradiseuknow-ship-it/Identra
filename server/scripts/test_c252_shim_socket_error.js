@@ -6,8 +6,11 @@
 //   而 connectUpstream 的 await ＋ 最多 3 次退避重试期间**完全无监听** —— 死上游恰是本
 //   shim 的目标场景（launch 时上游代理挂掉/凭证过期）。此时浏览器取消请求或关 tab，
 //   clientSocket 收到 ECONNRESET ⇒ 未捕获 'error' 事件 ⇒ **整个进程 exit 1**。
-//   外显两处：① C64 l1 子进程 exit=1、无 CHILD_RESULT 输出；② 后端运行 15m22s 后
-//   静默 exit 1，日志无任何堆栈（被杀与被崩在日志上不可区分，曾误判为「被外部杀掉」）。
+//   外显现场：C64 l1 子进程 exit=1、无 CHILD_RESULT 输出，栈为
+//   `read ECONNRESET at TCP.onStreamRead`。
+//   ★ 归因更正：「后端运行 15m22s 后静默 exit 1」曾被算作本缺陷，**已核实不成立**——
+//   那是回归套件 test_step11..16 用 spawn 起 server/index.js 抢同一端口，清理时把
+//   旧实例杀掉（无栈恰恰符合「被杀」）。本缺陷不可用「进程消失」泛证，必须看栈。
 //   同一类缺陷也在 handlePlainRequest（普通 http:// 转发）存在：req.socket / req 的
 //   'error' 同样挂在 connectUpstream 成功之后。
 //
