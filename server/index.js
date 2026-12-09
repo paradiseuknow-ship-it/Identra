@@ -379,7 +379,12 @@ router.post('/profiles/cleanup-queue', (req, res) => {
     }
     const budget = Math.max(1, Math.min(200, Number((req.body || {}).budget) || PROFILE_CLEANUP_BUDGET));
     const r = drainCleanupQueue(budget);
-    res.json({ ok: true, deleted: r.deleted, remaining: r.remaining, pending: deletedProfilesQueue.list().slice(0, 50) });
+    // C247：pendingFiles = 真实残留文件数（remaining 是「还有几个目录没清完」，
+    // 两者语义不同，前端要报的是文件数）。
+    res.json({
+      ok: true, deleted: r.deleted, remaining: r.remaining, pendingFiles: r.pendingFiles,
+      pending: deletedProfilesQueue.list().slice(0, 50),
+    });
   } catch (e) {
     res.status(500).json({ ok: false, error: String(e.message || e).slice(0, 200) });
   }
@@ -601,7 +606,17 @@ function drainCleanupQueue(budget) {
       // 文件被占用 / 被安全策略拦下 ⇒ 保留在队列里，下次再试（不丢任务）
     }
   }
-  return { deleted, remaining: deletedProfilesQueue.count() };
+  // C247：同时报告**残留文件数**（真实数字）与**待清理目录数**。
+  // 此前只返回目录数，前端把它当文件数报 ⇒ 用户看到「仍有 1 个文件待回收」
+  // 而实际可能还剩几百个文件（语义误导）。
+  const pendingItems = deletedProfilesQueue.list();
+  let pendingFiles = 0;
+  for (const item of pendingItems) {
+    try {
+      if (item.path && fs.existsSync(item.path)) pendingFiles += browserManager.countFilesIn(item.path);
+    } catch (e) { /* 统计失败不影响清理本身 */ }
+  }
+  return { deleted, remaining: pendingItems.length, pendingFiles };
 }
 
 // C242：删除环境的本地目录。返回 partial 时把目录入队，后续请求继续删。

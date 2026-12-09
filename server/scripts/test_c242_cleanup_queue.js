@@ -128,7 +128,8 @@ t('接线: 前端 api 暴露 cleanupProfileQueue', () => {
 
 t('接线: 前端删除环境后循环推进清理队列', () => {
   assert.ok(/cleanupProfileQueue/.test(appSrc), 'App.jsx 应调用 cleanupProfileQueue');
-  assert.ok(/for \(let i = 0; i < 60 && pending > 0; i\+\+\)/.test(appSrc), '应有循环推进');
+  // C247：循环变量从 pending 改名为 pendingFiles（pending 是目录数，pendingFiles 是文件数）
+  assert.ok(/for \(let i = 0; i < 60 && pendingFiles > 0; i\+\+\)/.test(appSrc), '应有循环推进');
 });
 
 // ============ 汇总 ============

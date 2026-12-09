@@ -956,6 +956,26 @@ function deleteProfileData(profileId, opts) {
   return r;
 }
 
+// C247：统计目录里还剩多少**文件**（含子目录里的）。
+// 为什么需要：队列的 `remaining` 是「还剩几个**目录**没清完」，而界面要告诉用户的是
+// 「还有多少**文件**待回收」—— 两者语义不同，此前前端把目录数当文件数报，
+// 用户看到「仍有 1 个文件待回收」而实际可能还剩几百个文件。
+// 实现上只数不删，不触发 safe-delete 计数。
+function countFilesIn(dir) {
+  let n = 0;
+  const walk = (d) => {
+    let entries = [];
+    try { entries = fs.readdirSync(d, { withFileTypes: true }); } catch (e) { return; }
+    for (const e of entries) {
+      const p = path.join(d, e.name);
+      if (e.isDirectory()) walk(p);
+      else n++;
+    }
+  };
+  walk(dir);
+  return n;
+}
+
 async function resolveLaunchIpGeo(profile, proxy) {
   // C193：委托 fp/ipGeo.js 的唯一实现（预览路径共用同一份判定与失败语义）。
   // strict=true 保持启动路径原契约：解析失败一律抛错阻断启动，绝不静默回退随机/本机。
@@ -2654,6 +2674,7 @@ module.exports = {
   getPages, switchToPage, openPage, closePage, acceptDialog, dismissDialog,
   PROFILES_ROOT, // C46：暴露根路径供守护测试断言 FPB_DATA_DIR 隔离解析
   deleteProfileData, // C189：「删除环境」时可选清盘（唯一实现，路径安全由 profileDataDir 保证）
+  countFilesIn, // C247：统计目录残留文件数（队列提示用真实数字，不用目录数）
   profileDataDir, // C189：暴露给孤儿目录清点/清理（只读 + 同一套根内解析，避免第二份路径拼接）
   // C192：代理切换热生效 —— 签名/复用决策是纯函数，暴露给守护真实执行；consumeProxyRelaunched 供路由回传提示
   proxySourceOf, proxySignature, planSessionReuse, consumeProxyRelaunched,

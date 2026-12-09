@@ -386,18 +386,21 @@ export default function App() {
       await loadProfiles();
       // C242：本地目录一次删不完（safe-delete 单请求删除数有上限）⇒ 服务端会把它入队，
       // 这里连续推进几次，把残留尽快清掉；用户不需要手动再来一遍。
-      let pending = (r && r.cleanupPending) || 0;
-      if (removeFiles && pending > 0) {
-        for (let i = 0; i < 60 && pending > 0; i++) {
+      // C247：pendingFiles 是**真实残留文件数**；remaining 是「还有几个目录没清完」。
+      // 此前把 remaining（目录数）当文件数报 ⇒ 用户看到「仍有 1 个文件待回收」，
+      // 实际可能还剩几百个文件。
+      let pendingFiles = (r && r.cleanupPending) || 0;
+      if (removeFiles && pendingFiles > 0) {
+        for (let i = 0; i < 60 && pendingFiles > 0; i++) {
           // eslint-disable-next-line no-await-in-loop
           const c = await api.cleanupProfileQueue({});
-          pending = (c && c.remaining) || 0;
+          pendingFiles = (c && (c.pendingFiles != null ? c.pendingFiles : c.remaining)) || 0;
           if (!c || !c.deleted) break;
         }
       }
       notify(removeFiles
-        ? (pending > 0
-          ? `已删除环境；本地目录仍有 ${pending} 个文件待回收（可稍后在「清理残留」里继续）`
+        ? (pendingFiles > 0
+          ? `已删除环境；本地目录仍有 ${pendingFiles} 个文件待回收（可稍后在「清理残留」里继续）`
           : '已删除环境及其本地数据文件')
         : '已删除环境（本地文件已保留）');
     } catch (e) {
