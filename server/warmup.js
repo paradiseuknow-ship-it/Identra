@@ -434,6 +434,14 @@ function resultHtml(profileId, state) {
             ? r.okSites + '/' + r.totalSites + ' 站成功 · 用时 ' + fmtDuration((state.finishedAt || Date.now()) - state.startedAt)
             : fmtDuration((state.finishedAt || Date.now()) - state.startedAt)));
 
+  // C239：快照时间 —— 这张页面是「某一次预热的结果」的静态快照（setContent 一次写入，
+  // 没有 URL、没有刷新入口）。不标时间的话，旧快照会被用户当成当前状态
+  // （真实事故：用户盯着上一次预热的 24→47，而实际早已 272/92）。
+  const snap = new Date(state.finishedAt || Date.now());
+  const sp = (n) => String(n).padStart(2, '0');
+  const snapTime = snap.getFullYear() + '-' + sp(snap.getMonth() + 1) + '-' + sp(snap.getDate())
+    + ' ' + sp(snap.getHours()) + ':' + sp(snap.getMinutes()) + ':' + sp(snap.getSeconds());
+
   const exit = r && r.exit;
   const exitLine = exit
     ? [
@@ -510,6 +518,7 @@ function resultHtml(profileId, state) {
     + '.tip{margin-top:16px;font-size:12px;color:#64748b;line-height:1.6}'
     + '</style></head><body><div class="card">'
     + '<h1>' + title + '</h1><div class="sub">环境 ' + esc(profileId) + ' · ' + esc(headline) + ' · 出口 ' + esc(exitLine) + '</div>'
+    + '<div class="row"><span class="k">快照时间</span><span class="v">' + esc(snapTime) + '</span></div>'
     + (r && !matureSkip
         ? '<div class="stats">'
           + '<div class="stat"><b class="' + (r.cookieDelta > 0 ? 'ok' : '') + '">' + (r.cookieDelta >= 0 ? '+' : '') + r.cookieDelta + '</b><span>Cookie 净增</span></div>'
@@ -534,9 +543,11 @@ function resultHtml(profileId, state) {
           + '本次是启动环境时被开关拦下的，没有访问任何站点、也没有写 Cookie。</div>'
         : (matureSkip
             ? '<div class="tip">本次没有访问任何站点 —— 重复预热既浪费代理流量，也会因为「同一环境反复访问同一批站」形成机械规律。'
-              + '需要强制补一轮（环境重置 / 长期闲置唤醒）：命令行加 <code>--force</code>，或在控制台点该环境的「养 Cookie」。</div>'
+              + '需要强制补一轮（环境重置 / 长期闲置唤醒）：命令行加 <code>--force</code>，或在控制台点该环境的「养 Cookie」。'
+              + '同一环境再次预热后，本页会<b>原地更新</b>为最新结果。</div>'
             : '<div class="tip">Cookie 已写入该环境的 profile 目录（浏览器是持久化上下文），关闭窗口不会丢；'
-              + '本页只是本次预热的结果快照，不随之后浏览更新。详细报告在 tools/cookie_warmup/logs/。</div>'))
+              + '本页是<b>本次预热结果的快照</b>，本身不会自动刷新 —— 同一环境再次预热后本页会<b>原地更新</b>为最新结果'
+              + '（旧快照页会被自动收起，不会堆在浏览器里冒充当前状态）。详细报告在 tools/cookie_warmup/logs/。</div>'))
     + '</div></body></html>';
 }
 
@@ -549,7 +560,25 @@ async function showResultPage(profileId, state) {
   const s = bm && typeof bm.getSession === 'function' ? bm.getSession(profileId) : null;
   if (!s || !s.context) return false;
   try {
-    const page = await s.context.newPage();
+    // C239：复用同一张结果页，不再每次预热都 newPage()。
+    // 旧实现每次预热都新开一个 tab，旧 tab 留在浏览器里继续显示**上一次**的过期快照，
+    // 用户盯着旧页以为「预热没生效」（真实事故：用户看到 24→47，实际早已 272/92）。
+    // 现在：保留最新创建的那张结果页并原地更新，更早的旧结果页直接关掉。
+    const TITLE = 'Cookie 预热结果';
+    let page = null;
+    let old = [];
+    try {
+      for (const p of s.context.pages()) {
+        try { if ((await p.title()) === TITLE) old.push(p); } catch (e) { /* 页面已被关掉 */ }
+      }
+    } catch (e) { old = []; }
+    if (old.length) {
+      page = old[old.length - 1];   // 最新创建的那张（用户多半正看着它）
+      for (let i = 0; i < old.length - 1; i++) {
+        try { await old[i].close(); } catch (e) { /* 关不掉不影响本次展示 */ }
+      }
+    }
+    if (!page) page = await s.context.newPage();
     await page.setContent(resultHtml(profileId, state), { waitUntil: 'domcontentloaded', timeout: 15000 });
     try { await page.bringToFront(); } catch (e) {}
     return true;
@@ -847,6 +876,8 @@ module.exports = {
   onBrowserStopped,
   normalizeResult,
   resultHtml,
+  // C239：结果页展示（导出以便守护真跑 tab 复用/旧页清理，而不是只能静态断言）
+  showResultPage,
   // C223：自动养 Cookie 的全局开关（设置面板读写；判定唯一入口）
   getAuto,
   setAuto,
