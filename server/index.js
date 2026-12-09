@@ -552,11 +552,20 @@ router.delete('/profiles/:id', (req, res) => {
       try {
         browserManager.deleteProfileData(req.params.id);
       } catch (e) {
-        console.warn('[delete] 本地数据目录清理失败:', e.message);
+        const msg = String(e.message || e);
+        // C241：区分两种失败原因 —— 「文件真被占用」与「被安全批量门槛拦下」。
+        // 旧实现一律报「可能仍被浏览器进程占用」，把安全策略问题说成了占用问题，
+        // 用户于是去停浏览器（没用）—— 真因是单次删除文件数超过上限。
+        const bulk = /BULK|批量|CONFIRM_REQUIRED|SAFE_DELETE/i.test(msg);
+        console.warn('[delete] 本地数据目录清理失败:', msg);
         return res.status(409).json({
           ok: false,
-          error: 'FILES_IN_USE',
-          detail: '本地数据目录删除失败（可能仍被浏览器进程占用）：「' + String(e.message || e).slice(0, 120) + '」。该环境未被删除，请先停止浏览器后重试，或取消勾选「同时删除本地文件」。',
+          error: bulk ? 'BULK_DELETE_BLOCKED' : 'FILES_IN_USE',
+          detail: bulk
+            ? '本地数据目录删除被安全批量策略拦下（单次删除的文件数有上限）：「' + msg.slice(0, 160) + '」。'
+              + '该环境未被删除。请稍后重试，或取消勾选「同时删除本地文件」只删除记录（本地目录可单独清理）。'
+            : '本地数据目录删除失败（可能仍被浏览器进程占用）：「' + msg.slice(0, 120) + '」。'
+              + '该环境未被删除，请先停止浏览器后重试，或取消勾选「同时删除本地文件」。',
         });
       }
     }

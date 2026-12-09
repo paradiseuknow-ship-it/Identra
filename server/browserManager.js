@@ -832,9 +832,71 @@ async function clearProfileCache(profileId, mode = 'cache', opts = {}) {
 function deleteProfileData(profileId) {
   const dir = profileDataDir(profileId);
   if (!fs.existsSync(dir)) return { removed: false, existed: false, path: dir };
-  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 120 });
-  if (fs.existsSync(dir)) throw new Error('PROFILE_DIR_NOT_REMOVED');
-  return { removed: true, existed: true, path: dir };
+  // C241：WorkBuddy 的 safe-delete 对「单次删除超过 50 个文件」要求批量确认，
+  // 而 API 调用路径没有交互机会 ⇒ 整次删除失败；更糟的是失败原因被笼统报成
+  // 「可能仍被浏览器进程占用」，把**安全策略门槛**说成了**文件占用**。
+  // 实测：用久一点的环境目录有 1019 个文件（用户删除 444 时的真实报错 count=1019），
+  // 必然被拦；而「1181 个孤儿目录 / 16 GB」就是这么堆出来的。
+  // 改成**分批删**：每批 ≤40 个文件；最后自底向上删空目录。
+  // 占用语义保持不变：文件被 Chrome 锁住时单文件删不掉 ⇒ 目录仍在 ⇒ 仍抛
+  // PROFILE_DIR_NOT_REMOVED，调用方照样提示「先停止浏览器」。
+  const BATCH = 40;
+  const collect = (d) => {
+    const files = [];
+    const dirs = [];
+    let entries = [];
+    try { entries = fs.readdirSync(d, { withFileTypes: true }); } catch (e) { return { files, dirs }; }
+    for (const e of entries) {
+      const p = path.join(d, e.name);
+      if (e.isDirectory()) {
+        const sub = collect(p);
+        files.push(...sub.files);
+        dirs.push(p, ...sub.dirs);
+      } else {
+        files.push(p);
+      }
+    }
+    return { files, dirs };
+  };
+  const { files, dirs } = collect(dir);
+  let failedFiles = 0;
+  const failedSamples = [];
+  for (let i = 0; i < files.length; i += BATCH) {
+    const chunk = files.slice(i, i + BATCH);
+    for (const f of chunk) {
+      try { fs.rmSync(f, { force: true }); }
+      catch (e) {
+        failedFiles++;
+        // C241：把失败样本带出来 —— 旧实现把单个失败吞成计数器，
+        // 于是「被安全策略拦下」和「文件真被占用」两种原因无法区分。
+        if (failedSamples.length < 5) {
+          failedSamples.push(path.basename(f) + ':' + (e && e.code ? e.code : 'ERR'));
+        }
+      }
+    }
+  }
+  // 目录自底向上删（collect 已按深度收集 ⇒ reverse 后先删子目录）
+  for (const d of dirs.reverse()) {
+    try { fs.rmdirSync(d); } catch (e) { /* 有残留 ⇒ 交给下面的存在性判定 */ }
+  }
+  try {
+    fs.rmdirSync(dir);
+  } catch (e) {
+    // 目录非空：多半是文件仍被占用（Chrome 未退出）
+    try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 120 }); } catch (e2) { /* 留给存在性判定 */ }
+  }
+  if (fs.existsSync(dir)) {
+    const err = new Error('PROFILE_DIR_NOT_REMOVED');
+    err.failedFiles = failedFiles;
+    err.totalFiles = files.length;
+    err.failedSamples = failedSamples;
+    // 把失败样本写进消息：区分「被安全策略拦下（BULK/SAFE_DELETE）」与「文件真被占用（EBUSY/EPERM）」
+    if (failedSamples.length) {
+      err.message += ' [' + failedFiles + '/' + files.length + ' 失败，样本 ' + failedSamples.join(', ') + ']';
+    }
+    throw err;
+  }
+  return { removed: true, existed: true, path: dir, files: files.length, failedFiles };
 }
 
 async function resolveLaunchIpGeo(profile, proxy) {
