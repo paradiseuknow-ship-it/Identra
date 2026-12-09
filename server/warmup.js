@@ -300,6 +300,9 @@ function publicState(profileId) {
     durationMs,
     cdpPort: s.cdpPort || null,
     requestedSites: s.sites || null,
+    // C244：进行中的站点进度（供卡片显示「2/3 站」）
+    doneSites: typeof s.doneSites === 'number' ? s.doneSites : null,
+    totalSites: typeof s.totalSites === 'number' ? s.totalSites : null,
     reason: s.reason || null,
     result: s.result || null,
     // 尾部日志只给最后 12 行：前端「进行中」展示的是进度感，不是调试面板。
@@ -827,6 +830,18 @@ async function start(profile, opts = {}) {
       if (!t) continue;
       state.tail.push(t);
       if (state.tail.length > MAX_TAIL_LINES) state.tail.shift();
+      // C244：顺手把「已访问站点数」数出来 ⇒ 前端卡片能显示「养 Cookie 进行中 · 2/3 站」。
+      // 判据用脚本自己的批次/站点标记：`(第1批 2/3)` 或 `(2/3)`。
+      // 只数「站点行」不算批次数，所以只匹配带站点序号的行。
+      const m = t.match(/^\(\s*(?:第\d+批\s*)?(\d+)\/(\d+)\s*\)/);
+      if (m) {
+        const done = Number(m[1]);
+        const total = Number(m[2]);
+        if (Number.isFinite(done) && Number.isFinite(total) && total > 0) {
+          state.doneSites = done;
+          state.totalSites = total;
+        }
+      }
     }
   };
   if (child.stdout) child.stdout.on('data', push);

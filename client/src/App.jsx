@@ -213,6 +213,9 @@ export default function App() {
   // 断线自愈，服务重启后也只是多试几次。间隔 5 秒（预热是分钟级的，没必要更密）。
   // 用 ref 存 timer：同一 profile 再次启动时先清旧轮询，避免两条链并行 → 同一条提示弹两次。
   const warmupPolls = useRef({});
+  // C244：正在跑的预热状态（id -> {status, startedAt, tail}）⇒ 卡片上能显示「养 Cookie 进行中…」。
+  // 此前预热状态只活在轮询闭包里，界面永远看不到「正在跑」——用户只能刷新页面去猜。
+  const [warmupStates, setWarmupStates] = useState({});
   const stopWarmupPoll = (id) => {
     const t = warmupPolls.current[id];
     if (t) { clearTimeout(t); delete warmupPolls.current[id]; }
@@ -228,9 +231,14 @@ export default function App() {
       const w = r && r.warmup;
       if (w && WARMUP_FINAL_STATES.indexOf(w.status) >= 0) {
         delete warmupPolls.current[id];
+        // 终态：从「进行中」列表里摘掉（失败/取消也要摘，否则卡片永远显示进行中）
+        setWarmupStates((m) => { const n = { ...m }; delete n[id]; return n; });
         const tst = buildWarmupToast(w);
         if (tst) toastBus.emit(tst.msg, tst.ok, { detail: tst.detail, durationMs: tst.durationMs });
         return;
+      }
+      if (w) {
+        setWarmupStates((m) => ({ ...m, [id]: w }));
       }
       warmupPolls.current[id] = setTimeout(tick, 5000);
     };
@@ -239,6 +247,39 @@ export default function App() {
   useEffect(() => () => {
     // 卸载时清空所有轮询定时器（避免定时器泄漏 / 卸载后 setState）
     Object.keys(warmupPolls.current).forEach((k) => stopWarmupPoll(k));
+  }, []);
+
+  // C244：控制台页面重开后，**接回正在跑的预热**。
+  // 此前 pollWarmup 只在「刚点启动 / 刚点养 Cookie」时挂上 ⇒ 用户刷新页面（或关掉再打开
+  // 控制台）后，正在跑的那一轮预热就没人盯了：既没有进度、也没有完成提示，
+  // 用户只能靠反复刷新页面去看结果 —— 这正是「这个页面只有重新打开才能刷新」的另一半。
+  // 现在挂载时主动探一次：凡是状态为 running/starting 的环境，重新挂上轮询。
+  const profilesRef = useRef([]);
+  useEffect(() => { profilesRef.current = profiles || []; }, [profiles]);
+  const resumedWarmups = useRef({});
+  useEffect(() => {
+    let alive = true;
+    (async () => {
+      const list = profilesRef.current || [];
+      for (const p of list) {
+        if (!alive) return;
+        try {
+          const r = await api.warmup(p.id);
+          if (!alive) return;
+          const w = r && r.warmup;
+          if (w && isWarmupRunning(w)) {
+            // 已经在轮询的不要重复挂（避免两条链并行 → 同一提示弹两次）
+            if (!warmupPolls.current[p.id]) {
+              resumedWarmups.current[p.id] = true;
+              pollWarmup(p.id);
+            }
+          }
+        } catch (e) { /* 静默：该环境没有预热记录 / 网络抖动 */ }
+      }
+    })();
+    return () => { alive = false; };
+    // 只在挂载时跑一次：后续新启动的预热由 launch / warmupNow 负责挂轮询
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   // C227：启动/重启是**长动作**（真机实测 41s：先经代理解析出口 IP，再拉起内核），
@@ -579,6 +620,7 @@ export default function App() {
                   onRotate={rotate} onExport={exportProfiles} onImport={importProfiles}
                   onExportCookies={exportCookies} onRemoveAll={openPurgeAll} onPurgeOrphans={scanOrphans}
                   onWarmup={warmupNow}
+                  warmupStates={warmupStates}
                   notify={notify} onBatch={() => setBatch({ count: 5, namePrefix: '批量配置' })}
                   launchingAt={launchingAt} launchErr={launchErr} launchTick={launchTick}
                   onDismissLaunchErr={(id) => setLaunchErr((m) => ({ ...m, [id]: null }))}
@@ -788,7 +830,7 @@ export default function App() {
 // C74：具名导出 ProfilesTab —— 守护测试（test_c74）SSR 探针需零浏览器渲染运行中配置态；
 // 对 Vite 构建零影响（default 导出 App 不变）。
 // UI 重构：Browser Profiles 成为清晰核心资源 —— 分组卡 + 运行态前置 + 指纹细节收敛到一行摘要。
-export function ProfilesTab({ profiles, proxies, runtime, onAdd, onEdit, onLaunch, onStop, onDuplicate, onRemove, onView, onRotate, onExport, onImport, onExportCookies, onBatch, onRemoveAll, onPurgeOrphans, onWarmup, notify,
+export function ProfilesTab({ profiles, proxies, runtime, onAdd, onEdit, onLaunch, onStop, onDuplicate, onRemove, onView, onRotate, onExport, onImport, onExportCookies, onBatch, onRemoveAll, onPurgeOrphans, onWarmup, warmupStates, notify,
   launchingAt, launchErr, launchTick, onDismissLaunchErr }) {
   const [integrity, setIntegrity] = useState(null); // { id, report } | null
   const [checkingId, setCheckingId] = useState(null);
@@ -866,6 +908,7 @@ export function ProfilesTab({ profiles, proxies, runtime, onAdd, onEdit, onLaunc
                 onView={onView} onStop={onStop} onExportCookies={onExportCookies} onLaunch={onLaunch}
                 onEdit={onEdit} onDuplicate={onDuplicate} onRotate={onRotate} onRemove={onRemove}
                 onWarmup={onWarmup}
+                warmupState={warmupStates && warmupStates[p.id]}
                 launchingAt={launchingAt && launchingAt[p.id]} launchErr={launchErr && launchErr[p.id]}
                 launchTick={launchTick} onDismissLaunchErr={onDismissLaunchErr}
                 runIntegrity={runIntegrity} checkingId={checkingId} />)}
@@ -902,7 +945,7 @@ export function ProfilesTab({ profiles, proxies, runtime, onAdd, onEdit, onLaunc
   );
 }
 
-function ProfileCard({ p, rt, fmtUptime, onView, onStop, onExportCookies, onLaunch, onEdit, onDuplicate, onRotate, onRemove, onWarmup, runIntegrity, checkingId,
+function ProfileCard({ p, rt, fmtUptime, onView, onStop, onExportCookies, onLaunch, onEdit, onDuplicate, onRotate, onRemove, onWarmup, warmupState, runIntegrity, checkingId,
   launchingAt, launchErr, launchTick, onDismissLaunchErr }) {
   // C227：启动中的秒数与阶段提示 —— 真机上这段可能持续 40s+，不给进度用户就当它死了
   const launching = !!launchingAt;
@@ -930,6 +973,23 @@ function ProfileCard({ p, rt, fmtUptime, onView, onStop, onExportCookies, onLaun
             正在启动 · 已等 {waitedSec}s
           </div>
           <div className="text-slate-400 mt-0.5">{launchPhase}</div>
+        </div>
+      )}
+      {/* C244：正在跑的预热 —— 页面重开后也要能看到「在跑」与已完成的站点数 */}
+      {warmupState && warmupState.status && (
+        <div className="mt-3 rounded-lg bg-amber-500/[0.07] border border-amber-900/40 px-3 py-2 text-xs">
+          <div className="text-amber-300/90 flex items-center gap-1.5">
+            <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse" />
+            养 Cookie 进行中
+            {warmupState.doneSites != null && warmupState.totalSites != null
+              ? ` · ${warmupState.doneSites}/${warmupState.totalSites} 站`
+              : ''}
+          </div>
+          {warmupState.tail && warmupState.tail.length > 0 && (
+            <div className="text-slate-400 mt-0.5 truncate">
+              {warmupState.tail[warmupState.tail.length - 1]}
+            </div>
+          )}
         </div>
       )}
       {/* C227：失败原因常驻在卡片上（Toast 一闪而过，而「为什么没起来」是当下最需要的信息） */}

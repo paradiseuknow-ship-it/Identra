@@ -40,6 +40,7 @@ const audit = require('./audit'); // CAP-O2：独立安全审计流
 const fpTemplates = require('./fpTemplates'); // CAP-A1：指纹模板库
 const proxyPool = require('./proxyPool'); // CAP-B1：代理池健康度与轮换
 const ipUsage = require('./ipUsage'); // C238：出口 IP 使用历史（复用检测）
+const emulationHelper = require('./emulationHelper'); // C243：外部脚本 attach + 时区自设片段
 const deletedProfilesQueue = require('./deletedProfilesQueue'); // C242：待清理 profile 目录队列
 const warmup = require('./warmup'); // C221：启动后自动 Cookie 预热（外部 Python 进程编排）
 
@@ -1074,6 +1075,28 @@ browserRouter.get('/browser/:id/cdp', async (req, res) => {
     res.json({ ok: true, cdp });
   } catch (e) {
     // Express 4 不捕获 async 抛错 ⇒ 不接住就是请求悬挂（客户端一直转圈，日志里什么都没有）。
+    res.status(500).json({ ok: false, error: String((e && e.message) || e).slice(0, 300) });
+  }
+});
+// C243：生成「外部脚本 attach + 自设时区」的一键片段。
+// 背景（全部实测）：CDP 的 Emulation.setTimezoneOverride 是 per-session 的，
+// 产品进程**纠正不了**外部脚本会话的时区（另一会话读同一 target 仍是宿主时区）；
+// 且 Windows 上 Chrome 忽略 --timezone-id ⇒ 启动参数不是解法。
+// 所以只能把「客户端自己该做什么」变成可粘贴的代码交给脚本作者。
+browserRouter.get('/browser/:id/attach-helper', async (req, res) => {
+  try {
+    const p = db.getProfile(req.params.id);
+    if (!p) return res.status(404).json({ error: 'not found' });
+    if (!guardProfile(res, req.identityUser, p, 'profile:use')) return;
+    const cdp = await browserManager.describeCdp(p.id);
+    const fp = p.fingerprint || {};
+    const helper = emulationHelper.buildAttachHelper({
+      cdpUrl: (cdp && (cdp.webSocketDebuggerUrl || cdp.debuggerUrl)) || (cdp && cdp.port ? 'http://127.0.0.1:' + cdp.port : null),
+      port: cdp && cdp.port,
+      timezone: fp.timezone || null,
+    });
+    res.json({ ok: true, helper, cdp: cdp || null, running: browserManager.isRunning(p.id) });
+  } catch (e) {
     res.status(500).json({ ok: false, error: String((e && e.message) || e).slice(0, 300) });
   }
 });

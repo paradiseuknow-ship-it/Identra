@@ -84,6 +84,24 @@ function buildAttachArgs(userDataDir, launchOpts, port) {
   ];
   if (opts.headless) args.push('--headless=new');
   if (opts.proxy && opts.proxy.server) args.push('--proxy-server=' + String(opts.proxy.server));
+  // C243：attach 模式把时区也落到启动参数（跨平台增强）。
+  // ⚠ 实测结论（Windows，headful/headless × 有/无 flag 共 4 组）：**Chrome 在 Windows 上
+  // 完全忽略 --timezone-id**（4/4 读数都是宿主时区 Asia/Shanghai）⇒ 这不是本平台的解法。
+  // 为什么仍保留：Chromium 在 POSIX 上支持该参数，跨平台部署时有效，且对 Windows 无害。
+  //
+  // ⚠ 真正决定性的实测（C243）：`Emulation.setTimezoneOverride` 是 **per-session** 的——
+  //   · 施加方自己的会话读到 Berlin；
+  //   · 另一个会话读**同一个 target** 仍是宿主时区；
+  //   · 产品侧对外部 target 施加 override，外部客户端读数**不变**。
+  // ⇒ 产品**无法**纠正别人 session 的时区。唯一可行的是让每个客户端自己设。
+  // 本产品的两处时区来源都已各自处理：
+  //   · 产品自己的会话 → applyAttachPageOverrides（context.on('page') 逐页覆写）；
+  //   · 预热脚本（独立 Python 进程）→ C240 传 --timezone，由脚本自己施加覆写。
+  // 外部第三方脚本 → 用 server/emulationHelper.js 生成的一键片段（见 attachSnippet）。
+  const tz = opts.timezoneId;
+  if (tz && typeof tz === 'string' && /^[A-Za-z][A-Za-z0-9_+-]*(\/[A-Za-z0-9_+-]+)*$/.test(tz.trim())) {
+    args.push('--timezone-id=' + tz.trim());
+  }
   return args.concat(Array.isArray(opts.args) ? opts.args : []);
 }
 
