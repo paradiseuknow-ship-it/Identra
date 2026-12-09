@@ -127,11 +127,11 @@ t('A5 countFilesIn 只数不删（不得触发删除计数）', () => {
 
     // 推进队列一次，核对 pendingFiles 与磁盘真实残留一致
     const q = await api('POST', '/api/profiles/cleanup-queue', {}, 60000);
-    t('B2 队列接口返回 pendingFiles 且与磁盘真实残留一致', () => {
+    t('B2 队列接口返回 pendingFiles 且与产品回收区真实残留一致', () => {
       assert.ok(q && q.ok === true, '队列接口失败: ' + JSON.stringify(q).slice(0, 200));
       assert.ok(typeof q.pendingFiles === 'number', '缺 pendingFiles');
       assert.ok(typeof q.remaining === 'number', '缺 remaining');
-      // 磁盘真实残留
+      // 磁盘真实残留（产品自己的回收区 .trash/）
       const trashDir = path.join(TMP, '.trash');
       let real = 0;
       if (fs.existsSync(trashDir)) {
@@ -142,6 +142,16 @@ t('A5 countFilesIn 只数不删（不得触发删除计数）', () => {
       if (q.remaining > 0 && q.pendingFiles > 0) {
         assert.notStrictEqual(q.pendingFiles, q.remaining, '两者语义应不同（文件数 vs 目录数）');
       }
+    });
+
+    t('B2b C248：走回收站时一次删完，不再入队', () => {
+      // C248：回收站路径（Shell API 移动）不受 safe-delete 批量计数约束 ⇒
+      // 删除一次就完成 ⇒ cleanupPending=0、cleanupQueue=0、无需增量队列。
+      assert.strictEqual(del && del.cleanupPending, 0, 'cleanupPending 应为 0，实际 ' + (del && del.cleanupPending));
+      assert.strictEqual(del && del.cleanupQueue, 0, 'cleanupQueue 应为 0，实际 ' + (del && del.cleanupQueue));
+      const trashDir = path.join(TMP, '.trash');
+      const left = fs.existsSync(trashDir) ? fs.readdirSync(trashDir).length : 0;
+      assert.strictEqual(left, 0, '产品回收区不应有残留（应进 Windows 回收站），实际 ' + left + ' 个目录');
     });
 
     t('B3 countFilesIn 与磁盘实际一致', () => {

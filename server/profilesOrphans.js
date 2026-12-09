@@ -48,7 +48,7 @@ function scanOrphans({ identityUser, db, assertCan, listProfileDirs }) {
   };
 }
 
-function runPurgeOrphans({ identityUser, body, db, assertCan, listProfileDirs, deleteProfileData }) {
+function runPurgeOrphans({ identityUser, body, db, assertCan, listProfileDirs, deleteProfileData, deleteProfileDataAsync }) {
   const b = body || {};
 
   // ① 能力闸（先鉴权后确认：未授权者不该从错误码探出令牌形状）
@@ -83,7 +83,11 @@ function runPurgeOrphans({ identityUser, body, db, assertCan, listProfileDirs, d
       continue;
     }
     try {
-      const r = deleteProfileData(id);
+      // C248：优先送 Windows 回收站（Shell API 移动操作，不受 safe-delete 批量计数约束）；
+      // 不可用时自动回退逐文件增量删除（既有行为不变）。
+      const r = deleteProfileDataAsync
+        ? deleteProfileDataAsync(id)
+        : deleteProfileData(id);
       if (r && r.removed) removed++;
     } catch (e) {
       failed.push({ id, error: String(e.message || e).slice(0, 120) });

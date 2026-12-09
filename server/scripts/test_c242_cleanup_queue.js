@@ -104,7 +104,8 @@ const appSrc = fs.readFileSync(path.join(__dirname, '..', '..', 'client', 'src',
 t('接线: 删除路由用预算模式并把删不完的目录入队', () => {
   const i = indexSrc.indexOf("router.delete('/profiles/:id'");
   const seg = indexSrc.slice(i, i + 2600);
-  assert.ok(/deleteProfileData\(req\.params\.id,\s*\{\s*budget/.test(seg), '删除路由应传 budget');
+  // C248：函数名加了 Async 后缀（优先送回收站；失败自动回退同步版）
+  assert.ok(/deleteProfileData(Async)?\(req\.params\.id,\s*\{\s*budget/.test(seg), '删除路由应传 budget');
   assert.ok(/deletedProfilesQueue\.enqueue\(/.test(seg), 'partial 时应入队');
 });
 

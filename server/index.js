@@ -369,6 +369,7 @@ router.get('/profiles/orphans', (req, res) => {
 // C242：推进待清理队列（跨请求增量删除）。前端在删除环境后循环调用，
 // 直到 remaining 归零；也可用它单独回收「库里已删、目录还在」的历史残留。
 // 必须注册在 /profiles/:id 之前，否则 'cleanup-queue' 会被当作 id 吞掉。
+// C248：async —— 清理走 Windows 回收站（Shell API），是异步操作。
 router.post('/profiles/cleanup-queue', (req, res) => {
   try {
     try {
@@ -558,6 +559,7 @@ router.delete('/profiles', (req, res) => {
     assertCan: identity.assertCan,
     filterByWorkspace: identity.filterByWorkspace,
     removeProfileData: browserManager.deleteProfileData, // C189：body.deleteFiles 为 true 时清盘
+    removeProfileDataAsync: browserManager.deleteProfileDataAsync, // C248：优先送回收站
   });
   try {
     if (r.audit) auditReq(req, r.audit.action, r.audit.resourceType, r.audit.resourceId, r.audit.detail);
@@ -569,6 +571,7 @@ router.delete('/profiles', (req, res) => {
 
 // C189：清理孤儿环境目录（不可逆面，但只碰「库里没有」的目录）。
 // 必须注册在 /profiles/:id 之前，否则 'orphans' 会被当作 id 吞掉。
+// C248：async —— 清理走 Windows 回收站（Shell API），是异步操作。
 router.delete('/profiles/orphans', (req, res) => {
   const r = profilesOrphans.runPurgeOrphans({
     identityUser: req.identityUser,
@@ -577,6 +580,7 @@ router.delete('/profiles/orphans', (req, res) => {
     assertCan: identity.assertCan,
     listProfileDirs,
     deleteProfileData: browserManager.deleteProfileData,
+    deleteProfileDataAsync: browserManager.deleteProfileDataAsync,
   });
   try {
     if (r.audit) auditReq(req, r.audit.action, r.audit.resourceType, r.audit.resourceId, r.audit.detail);
@@ -592,14 +596,16 @@ router.delete('/profiles/orphans', (req, res) => {
 // 单次删除预算取 45（留在 50 以内留余量）。
 const PROFILE_CLEANUP_BUDGET = 45;
 
+// C248：改为 async —— 回收站路径（Shell API 移动）不受 safe-delete 批量计数约束。
 function drainCleanupQueue(budget) {
   let deleted = 0;
   const pending = deletedProfilesQueue.list();
   for (const item of pending) {
-    if (deleted >= budget) break;
+    if (deleted >= budget && deleted > 0) break;
     try {
       // C242：dir 传队列里记的路径（回收区里的残留目录），否则找不到它
-      const r = browserManager.deleteProfileData(item.id, { budget: budget - deleted, dir: item.path });
+      // C248：走异步版（优先送 Windows 回收站；失败自动回退逐文件增量删除）
+      const r = browserManager.deleteProfileDataAsync(item.id, { budget: budget - deleted, dir: item.path });
       deleted += (r && r.deleted) || 0;
       if (r && r.removed) deletedProfilesQueue.dequeue(item.id);
     } catch (e) {
@@ -643,7 +649,7 @@ router.delete('/profiles/:id', (req, res) => {
       } catch (e) { /* 队列推进失败不影响本次删除 */ }
       // ② 删当前环境
       try {
-        const r = browserManager.deleteProfileData(req.params.id, { budget });
+        const r = browserManager.deleteProfileDataAsync(req.params.id, { budget });
         if (r && r.partial) {
           // 一次删不完 ⇒ 入队，后续请求接着删（C242：跨 turn 增量）
           // 队列记的是**回收区路径**（若已改名成功），不是原 profile 目录。

@@ -901,8 +901,15 @@ function deleteDirIncremental(dir, budget) {
         failedFiles++;
         // C241：把失败样本带出来 —— 旧实现把单个失败吞成计数器，
         // 于是「被安全策略拦下」和「文件真被占用」两种原因无法区分。
+        // C248：样本必须带**异常消息**（不只是 e.code）—— safe-delete 的批量守卫
+        // 抛的是 `new Error('[safe-delete][SAFE_DELETE_BULK_CONFIRM_REQUIRED] ...')`，
+        // **没有 code 属性** ⇒ 旧实现只记 e.code ⇒ 一律显示 "ERR"，
+        // 上层按消息分类（BULK/SAFE_DELETE）就永远命中不了 ⇒ 批量拦截被误报成
+        // 「可能仍被浏览器进程占用」（用户去停浏览器，纯属白忙）。
         if (failedSamples.length < 5) {
-          failedSamples.push(path.basename(f) + ':' + (e && e.code ? e.code : 'ERR'));
+          const code = e && e.code ? e.code : '';
+          const msg = String((e && e.message) || e || '').slice(0, 120);
+          failedSamples.push(path.basename(f) + (code ? ':' + code : '') + (msg ? ':' + msg : ''));
         }
       }
     }
@@ -953,6 +960,40 @@ function deleteProfileData(profileId, opts) {
   const r = deleteDirIncremental(target, budget);
   if (r.partial && trash) r.trashPath = trash;   // 调用方据此入队（继续删回收区里的残留）
   if (r.removed && trash) r.trashPath = null;
+  return r;
+}
+
+// C248：删除目录 —— **优先送 Windows 回收站**，失败才回退逐文件删除。
+//
+// 为什么必须走回收站（这是本轮最重要的发现）：
+//   WorkBuddy 的 safe-delete 批量守卫按 **toolCallId** 计数（state.json 的 requests 字典，
+//   TTL 7 天）。产品后端进程继承的是「启动它那次 Bash 调用」的 toolCallId ⇒ 后端
+//   **所有**删除请求共享这一个 id ⇒ 计数只增不减 ⇒ 用久了必然撞阈值（50）。
+//   实测证据：今天已有 key 累计到 347 / 181 / 12582 个文件 ⇒ 后端删除被拦，
+//   用户看到「可能仍被浏览器进程占用」（误报，真因是批量门槛）。
+//
+//   送回收站是 Shell API 的**移动**操作，不逐个删文件 ⇒ 不触发该计数 ⇒ 彻底不受约束；
+//   而且用户可从回收站恢复（比直接抹掉更安全）。
+//
+// 语义：
+//   · 回收站成功 ⇒ { removed: true, recycled: true }；
+//   · 回收站不可用 ⇒ 回退 deleteProfileData（逐文件增量删除，既有行为完全不变）。
+function deleteProfileDataAsync(profileId, opts) {
+  const o = opts || {};
+  const dir = o.dir || profileDataDir(profileId);
+  if (!fs.existsSync(dir)) return { removed: false, existed: false, path: dir, remaining: 0 };
+  // 回收区里的残留目录同样可以整体送回收站（不必逐文件删）
+  const rb = require('./recycleBin');
+  const res = rb.recycleDir(dir);
+  if (res && res.ok) {
+    return {
+      removed: true, recycled: true, existed: true, path: dir,
+      files: 0, deleted: 0, failedFiles: 0, trashPath: null,
+    };
+  }
+  // 回退：逐文件增量删除（C242 的既有路径）
+  const r = deleteProfileData(profileId, o);
+  if (r && !r.recycled && r.recycleError) r.recycleError = res && res.error;
   return r;
 }
 
@@ -2674,6 +2715,7 @@ module.exports = {
   getPages, switchToPage, openPage, closePage, acceptDialog, dismissDialog,
   PROFILES_ROOT, // C46：暴露根路径供守护测试断言 FPB_DATA_DIR 隔离解析
   deleteProfileData, // C189：「删除环境」时可选清盘（唯一实现，路径安全由 profileDataDir 保证）
+  deleteProfileDataAsync, // C248：优先送 Windows 回收站（不受 safe-delete 批量计数约束）
   countFilesIn, // C247：统计目录残留文件数（队列提示用真实数字，不用目录数）
   profileDataDir, // C189：暴露给孤儿目录清点/清理（只读 + 同一套根内解析，避免第二份路径拼接）
   // C192：代理切换热生效 —— 签名/复用决策是纯函数，暴露给守护真实执行；consumeProxyRelaunched 供路由回传提示

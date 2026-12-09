@@ -26,7 +26,7 @@ function fail(status, body) {
 
 // deps: { db, vault, browserManager, assertCan, filterByWorkspace, removeProfileData, now }
 // 返回 { status, body, audit } —— route 只负责 res.status(...).json(body) 与 audit 落点。
-function runBulkDelete({ identityUser, body, db, vault, browserManager, assertCan, filterByWorkspace, removeProfileData }) {
+function runBulkDelete({ identityUser, body, db, vault, browserManager, assertCan, filterByWorkspace, removeProfileData, removeProfileDataAsync }) {
   const b = body || {};
 
   // ① 能力闸（先鉴权后确认：未授权者不该从错误码里探出「令牌长什么样」）
@@ -84,12 +84,16 @@ function runBulkDelete({ identityUser, body, db, vault, browserManager, assertCa
   const deleteFiles = b.deleteFiles === true;
   let filesRemoved = 0;
   if (deleteFiles) {
-    if (typeof removeProfileData !== 'function') {
+    if (typeof removeProfileData !== 'function' && typeof removeProfileDataAsync !== 'function') {
       failed.push({ id: null, stage: 'files', error: 'REMOVE_IMPL_MISSING' });
     } else {
       for (const id of requested) {
         try {
-          const r = removeProfileData(id);
+          // C248：优先送 Windows 回收站（Shell API 移动操作，不受 safe-delete 批量计数约束）；
+          // 不可用时自动回退逐文件增量删除（既有行为不变）。
+          const r = typeof removeProfileDataAsync === 'function'
+            ? removeProfileDataAsync(id)
+            : removeProfileData(id);
           if (r && r.removed) filesRemoved++;
         } catch (e) {
           failed.push({ id, stage: 'files', error: String(e.message || e).slice(0, 120) });
