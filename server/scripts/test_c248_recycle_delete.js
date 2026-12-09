@@ -77,16 +77,29 @@ function makeDir(id, n) {
     assert.ok(!/':\' \+ \(e && e\.code \? e\.code : \'ERR\'\)/.test(seg), '仍在只取 e.code');
   });
 
-  t('A4 四个清理入口都走回收站版（且保持同步契约）', () => {
+  t('A4 四个清理入口都走回收站版', () => {
     assert.ok(/deleteProfileDataAsync/.test(idxSrc), '未使用回收站删除');
-    // 路由回调必须保持**同步**（async 会波及既有守护的调用契约）
-    assert.ok(/router\.delete\('\/profiles\/:id', \(req, res\)/.test(idxSrc), '删除环境路由签名被改');
+    // C249：删除环境与批量删除的路由必须是 **async** —— 它们要 await close()
+    //   （close 是 async，不等它退完就清盘 ⇒ 目录仍被占用 ⇒ 回收站搬不动）。
+    assert.ok(/router\.delete\('\/profiles\/:id', async/.test(idxSrc), '删除环境路由应 async（要 await close）');
+    assert.ok(/router\.delete\('\/profiles', async/.test(idxSrc), '批量删除路由应 async');
+    // 孤儿清理与清理队列保持**同步**（不涉及 close，回收站实现是同步的）
     assert.ok(/router\.post\('\/profiles\/cleanup-queue', \(req, res\)/.test(idxSrc), 'cleanup-queue 路由签名被改');
     assert.ok(/router\.delete\('\/profiles\/orphans', \(req, res\)/.test(idxSrc), 'orphans 路由签名被改');
-    assert.ok(/router\.delete\('\/profiles', \(req, res\)/.test(idxSrc), '批量删除路由签名被改');
     // 批量删除与孤儿清理也要用回收站版
     assert.ok(/removeProfileDataAsync: browserManager\.deleteProfileDataAsync/.test(idxSrc), '批量删除未接回收站');
     assert.ok(/deleteProfileDataAsync: browserManager\.deleteProfileDataAsync/.test(idxSrc), '孤儿清理未接回收站');
+  });
+
+  t('A9 删除前必须 await close（否则目录仍被占用，回收站搬不动）', () => {
+    // 删除环境路由（在 index.js）
+    const i = idxSrc.indexOf("router.delete('/profiles/:id'");
+    const seg = idxSrc.slice(i, i + 2000);
+    assert.ok(/await browserManager\.close\(/.test(seg), '删除环境未 await close');
+    // 批量删除（在 profilesBulkDelete.js 里实现，路由只做转发）
+    const bulkSrc = fs.readFileSync(path.join(ROOT, 'server', 'profilesBulkDelete.js'), 'utf8');
+    assert.ok(/await browserManager\.close\(/.test(bulkSrc), '批量删除未 await close');
+    assert.ok(/async function runBulkDelete/.test(bulkSrc), 'runBulkDelete 应为 async（要 await close）');
   });
 
   t('A5 recycleBin 用环境变量传路径（PowerShell -Command 后接位置参数不可靠）', () => {
@@ -104,6 +117,23 @@ function makeDir(id, n) {
     const src = rbSrc;
     assert.ok(/ok: false/.test(src), '未区分失败');
     assert.ok(/不存在/.test(src) || /missing/.test(src), '未处理目录不存在');
+  });
+
+  t('A7 批量拦截的分类正则必须覆盖 safe-delete 的**实际消息形态**', () => {
+    // C248 集成验证实测样本：`[safe-delete] 操作失败: ERROR ...`（连字符）
+    // 旧正则只有 `SAFE_DELETE`（下划线）⇒ 命中不了 ⇒ 批量拦截被误报成「浏览器占用」。
+    const i = idxSrc.indexOf('const bulk =');
+    assert.ok(i > 0, '未找到批量分类判定');
+    const seg = idxSrc.slice(i, i + 300);
+    assert.ok(/safe\[-_]delete/i.test(seg), '正则未覆盖 safe-delete 连字符形态');
+    assert.ok(/BULK/i.test(seg), '正则未覆盖 BULK 形态');
+  });
+
+  t('A8 删除路由的错误分类必须区分「批量拦截」与「真占用」', () => {
+    const i = idxSrc.indexOf("router.delete('/profiles/:id'");
+    const seg = idxSrc.slice(i, i + 3200);
+    assert.ok(/BULK_DELETE_BLOCKED/.test(seg), '缺批量拦截的错误码');
+    assert.ok(/FILES_IN_USE/.test(seg), '缺真占用的错误码');
   });
 
   // ---------------- B 组：真跑 ----------------

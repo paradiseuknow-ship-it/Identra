@@ -85,9 +85,9 @@ function makeDeps(opts = {}) {
   return deps;
 }
 
-function run(over = {}, opts = {}) {
+async function run(over = {}, opts = {}) {
   const deps = makeDeps(opts);
-  const r = policy.runBulkDelete({
+  const r = await policy.runBulkDelete({
     identityUser: 'identityUser' in over ? over.identityUser : USER,
     body: 'body' in over ? over.body : { confirm: 'DELETE_ALL' },
     db: deps.db, vault: deps.vault, browserManager: deps.browserManager,
@@ -99,53 +99,67 @@ function run(over = {}, opts = {}) {
 // ---------------------------------------------------------------- A. 策略层：闸门与零副作用
 section('A. 策略层：确认令牌 / 授权 fail-closed / 顺序 / 落盘次数');
 
-{
-  const { r, deps } = run({ body: {} });
+(async () => {
+  const { r, deps } = await run({ body: {} });
   eq('A1 缺令牌 → 400', r.status, 400);
   eq('A1 error=CONFIRM_REQUIRED', r.body.error, 'CONFIRM_REQUIRED');
   eq('A1 expected=DELETE_ALL', r.body.expected, 'DELETE_ALL');
   ok('A1 零副作用（未读未删未清）', deps.events.length === 0, deps.events.join(','));
-}
 
-{
-  const { r, deps } = run({ body: { confirm: 'delete_all' } });
+})();
+
+
+(async () => {
+  const { r, deps } = await run({ body: { confirm: 'delete_all' } });
   eq('A2 令牌大小写不符 → 400', r.status, 400);
   ok('A2 零副作用', deps.events.length === 0, deps.events.join(','));
-}
-{
-  const { r } = run({ body: { confirm: 'DELETE_ALL_EXTRA' } });
-  eq('A2b 令牌必须严格相等（尾部多余字符也拒）', r.status, 400);
-}
 
-{
+})();
+
+(async () => {
+  const { r } = await run({ body: { confirm: 'DELETE_ALL_EXTRA' } });
+  eq('A2b 令牌必须严格相等（尾部多余字符也拒）', r.status, 400);
+
+})();
+
+
+(async () => {
   const denied = () => { const e = new Error('forbidden'); e.status = 403; throw e; };
-  const { r, deps } = run({ assertCan: denied }, { assertCan: denied });
+  const { r, deps } = await run({ assertCan: denied }, { assertCan: denied });
   eq('A3 无 profile:manage → 403', r.status, 403);
   ok('A3 零副作用（鉴权先于一切）', deps.events.length === 0, deps.events.join(','));
-}
 
-{
+})();
+
+
+(async () => {
   const unauth = () => { const e = new Error('nope'); e.status = 401; throw e; };
-  const { r } = run({ assertCan: unauth }, { assertCan: unauth });
+  const { r } = await run({ assertCan: unauth }, { assertCan: unauth });
   eq('A4 未登录 → 401 UNAUTHORIZED', [r.status, r.body.error], [401, 'UNAUTHORIZED']);
-}
 
-{
-  const { r, deps } = run({ body: { confirm: 'DELETE_ALL', ids: ['p1', 'ghost'] } });
+})();
+
+
+(async () => {
+  const { r, deps } = await run({ body: { confirm: 'DELETE_ALL', ids: ['p1', 'ghost'] } });
   eq('A5 含不可见 id → 403', r.status, 403);
   eq('A5 error=FORBIDDEN_OR_NOT_FOUND', r.body.error, 'FORBIDDEN_OR_NOT_FOUND');
   eq('A5 列出违规 id', r.body.ids, ['ghost']);
   ok('A5 绝不部分删除（零副作用）', deps.events.filter((e) => e === 'db' || e === 'vault').length === 0, deps.events.join(','));
-}
 
-{
-  const { r, deps } = run({ body: { confirm: 'DELETE_ALL', ids: ['p2'] } }, { profiles: [{ id: 'p1', workspaceId: WS }, { id: 'p2', workspaceId: 'other' }] });
+})();
+
+
+(async () => {
+  const { r, deps } = await run({ body: { confirm: 'DELETE_ALL', ids: ['p2'] } }, { profiles: [{ id: 'p1', workspaceId: WS }, { id: 'p2', workspaceId: 'other' }] });
   eq('A5b 跨工作区 id → 403', r.status, 403);
   ok('A5b 零副作用', deps.events.filter((e) => e === 'db').length === 0);
-}
 
-{
-  const { r, deps } = run();
+})();
+
+
+(async () => {
+  const { r, deps } = await run();
   eq('A6 全量删除 → 200', r.status, 200);
   eq('A6 deleted=3', r.body.deleted, 3);
   eq('A6 closed=1（仅 p2 在运行）', r.body.closed, 1);
@@ -153,24 +167,30 @@ section('A. 策略层：确认令牌 / 授权 fail-closed / 顺序 / 落盘次�
   const seq = deps.events.filter((e) => e === 'vault' || e === 'db' || e.startsWith('close:'));
   eq('A6 顺序 = close → vault → db', seq, ['close:p2', 'vault', 'db']);
   ok('A6 close 发生在 isRunning 之后', deps.events.indexOf('isRunning:p2') < deps.events.indexOf('close:p2'));
-}
 
-{
-  const { deps } = run();
+})();
+
+
+(async () => {
+  const { deps } = await run();
   eq('A7 db.deleteProfiles 只调用 1 次（O(1) 落盘）', deps.calls.db, 1);
   eq('A7 vault.deleteManyProfileSecrets 只调用 1 次', deps.calls.vault, 1);
   eq('A7 vault 收到全部目标 id', deps.lastVaultIds, ['p1', 'p2', 'p3']);
-}
 
-{
-  const { r, deps } = run({}, { profiles: [] });
+})();
+
+
+(async () => {
+  const { r, deps } = await run({}, { profiles: [] });
   eq('A8 空环境 → 200 deleted 0', [r.status, r.body.deleted], [200, 0]);
   eq('A8 空环境零副作用', deps.events.filter((e) => e === 'db' || e === 'vault').length, 0);
   ok('A8 空环境不产生审计', r.audit === null, JSON.stringify(r.audit));
-}
 
-{
-  const { r } = run();
+})();
+
+
+(async () => {
+  const { r } = await run();
   ok('A9 审计动作 = profile.bulk_delete', r.audit && r.audit.action === 'profile.bulk_delete', JSON.stringify(r.audit));
   // C189 同步：审计 detail 新增 filesRemoved / deleteFiles（记录是否清盘，属审计要素）。
   // 这里由「整对象全等」改为「逐字段精确断言」——覆盖面不减：原四字段仍要求值完全相等，
@@ -181,32 +201,40 @@ section('A. 策略层：确认令牌 / 授权 fail-closed / 顺序 / 落盘次�
   eq('A9 审计 detail 记录清盘口径（缺省不清盘）',
     r.audit && { deleteFiles: r.audit.detail.deleteFiles, filesRemoved: r.audit.detail.filesRemoved },
     { deleteFiles: false, filesRemoved: 0 });
-}
 
-{
-  const { r } = run({ body: { confirm: 'DELETE_ALL', ids: ['p1', 'p2'] } });
+})();
+
+
+(async () => {
+  const { r } = await run({ body: { confirm: 'DELETE_ALL', ids: ['p1', 'p2'] } });
   eq('A9b 显式 ids 的 scope=ids', r.audit && r.audit.detail.scope, 'ids');
   eq('A9b 显式 ids 只删这两个', r.body.deleted, 2);
-}
 
-{
-  const { r, deps } = run({}, { closeThrows: 'p2' });
+})();
+
+
+(async () => {
+  const { r, deps } = await run({}, { closeThrows: 'p2' });
   eq('A10 close 抛错仍完成删除', [r.status, r.body.deleted], [200, 3]);
   ok('A10 close 失败被记录（stage=close）', r.body.failed.some((f) => f.stage === 'close' && f.id === 'p2'), JSON.stringify(r.body.failed));
   ok('A10 close 失败不阻断 db', deps.events.includes('db'));
-}
 
-{
-  const { r, deps } = run({}, { vaultThrows: true });
+})();
+
+
+(async () => {
+  const { r, deps } = await run({}, { vaultThrows: true });
   eq('A11 vault 抛错仍完成删除', [r.status, r.body.deleted], [200, 3]);
   ok('A11 vault 失败被记录（stage=vault）', r.body.failed.some((f) => f.stage === 'vault'), JSON.stringify(r.body.failed));
   ok('A11 vault 失败不阻断 db', deps.events.includes('db'));
-}
+
+})();
+
 
 // ---------------------------------------------------------------- B. 真实原语
 section('B. 真实原语：db.deleteProfiles / vault.deleteManyProfileSecrets');
 
-{
+(async () => {
   db.saveProfiles([
     { id: 'p1', name: 'A' }, { id: 'p2', name: 'B' }, { id: 'p3', name: 'C' },
   ]);
@@ -219,9 +247,11 @@ section('B. 真实原语：db.deleteProfiles / vault.deleteManyProfileSecrets');
   eq('B2 不存在的 id → removed=0', r2.removed, 0);
   eq('B2 未误删已有记录', db.getProfiles().map((p) => p.id), ['p2']);
   eq('B3 空输入 no-op', db.deleteProfiles([]).removed, 0);
-}
 
-{
+})();
+
+
+(async () => {
   vault.setProfileSecrets('p1', { email: 'a@x.com', password: 'pw1' });
   vault.setProfileSecrets('p2', { email: 'b@x.com', password: 'pw2' });
   vault.setProfileSecrets('keep', { email: 'k@x.com', password: 'pw3' });
@@ -232,7 +262,9 @@ section('B. 真实原语：db.deleteProfiles / vault.deleteManyProfileSecrets');
   ok('B5 未选中的条目必须保留（绝不整表清空）', !!vault.getProfileSecrets('keep'));
   eq('B6 空输入 no-op', vault.deleteManyProfileSecrets([]), 0);
   ok('B6 空输入后 keep 仍在', !!vault.getProfileSecrets('keep'));
-}
+
+})();
+
 
 // ---------------------------------------------------------------- C. 接线（防策略被旁路另写一份）
 section('C. 接线：路由只转发、前端闸门在位');
@@ -242,7 +274,7 @@ const apiSrc = fs.readFileSync(path.join(ROOT, 'client', 'src', 'api.js'), 'utf8
 const appSrc = fs.readFileSync(path.join(ROOT, 'client', 'src', 'App.jsx'), 'utf8');
 
 ok('C1 DELETE /profiles 委托 profilesBulkDelete.runBulkDelete',
-  /router\.delete\('\/profiles',\s*\(req,\s*res\)\s*=>\s*\{[\s\S]{0,600}profilesBulkDelete\.runBulkDelete\(/.test(indexSrc));
+  /router\.delete\('\/profiles',\s*(async\s*)?\(req,\s*res\)\s*=>\s*\{[\s\S]{0,600}profilesBulkDelete\.runBulkDelete\(/.test(indexSrc));
 ok('C2 只存在一个 DELETE /profiles 定义（无重复注册）',
   (indexSrc.match(/router\.delete\('\/profiles',/g) || []).length === 1);
 ok('C3 路由层不再自行实现删除序列（无双份实现）',

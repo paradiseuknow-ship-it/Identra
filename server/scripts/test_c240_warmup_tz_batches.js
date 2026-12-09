@@ -156,6 +156,14 @@ t('接线: 手动「养 Cookie」不续跑（不传 maxBatches）', () => {
 t('接线: 时区取自 profile 指纹', () => {
   assert.ok(warmupSrc.indexOf('profile.fingerprint.timezone') >= 0);
 });
+// C248：预热报告的**顶层字段名**是 `profile`（不是 `profileId`）。
+// 这个坑踩过一次：集成脚本按 profileId 查报告 ⇒ 永远找不到 ⇒ 误判「预热没产出报告」。
+// 报告结构由 tools/cookie_warmup/main.py 落盘，这里钉住它，避免将来改名再踩。
+t('接线: 预热报告的顶层字段名是 profile（不是 profileId）', () => {
+  const mainPy = fs.readFileSync(path.join(__dirname, '..', '..', 'tools', 'cookie_warmup', 'main.py'), 'utf8');
+  assert.ok(/"profile":\s*args\.profile/.test(mainPy), '报告应落盘 "profile": args.profile');
+  assert.ok(/"profileId":\s*args\.profile/.test(mainPy) === false, '不应另有 profileId 字段（避免两套命名）');
+});
 
 // ============ 汇总 ============
 const failed = results.filter((r) => !r.ok);

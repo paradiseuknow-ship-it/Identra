@@ -26,7 +26,7 @@ function fail(status, body) {
 
 // deps: { db, vault, browserManager, assertCan, filterByWorkspace, removeProfileData, now }
 // 返回 { status, body, audit } —— route 只负责 res.status(...).json(body) 与 audit 落点。
-function runBulkDelete({ identityUser, body, db, vault, browserManager, assertCan, filterByWorkspace, removeProfileData, removeProfileDataAsync }) {
+async function runBulkDelete({ identityUser, body, db, vault, browserManager, assertCan, filterByWorkspace, removeProfileData, removeProfileDataAsync }) {
   const b = body || {};
 
   // ① 能力闸（先鉴权后确认：未授权者不该从错误码里探出「令牌长什么样」）
@@ -64,7 +64,8 @@ function runBulkDelete({ identityUser, body, db, vault, browserManager, assertCa
   const failed = [];
   for (const id of requested) {
     try {
-      if (browserManager.isRunning(id)) { browserManager.close(id); closed++; }
+      // C249：必须 await —— close() 是 async，不等它退完就开始清盘 ⇒ 目录仍被占用
+      if (browserManager.isRunning(id)) { await browserManager.close(id); closed++; }
     } catch (e) {
       failed.push({ id, stage: 'close', error: String(e.message || e).slice(0, 120) });
     }

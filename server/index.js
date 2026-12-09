@@ -549,8 +549,8 @@ router.post('/profiles/:id/duplicate', async (req, res) => {
 // 策略（能力闸 / 确认令牌 / 授权 fail-closed / close→vault→db 顺序 / O(1) 落盘）全在
 // server/profilesBulkDelete.js —— 路由只做转发与审计落点，好让这些不可逆面的闸门
 // 能被离线守护**真实执行**（test_c185），而不是靠 grep 断言源码文本。
-router.delete('/profiles', (req, res) => {
-  const r = profilesBulkDelete.runBulkDelete({
+router.delete('/profiles', async (req, res) => {
+  const r = await profilesBulkDelete.runBulkDelete({
     identityUser: req.identityUser,
     body: req.body,
     db,
@@ -626,7 +626,7 @@ function drainCleanupQueue(budget) {
 }
 
 // C242：删除环境的本地目录。返回 partial 时把目录入队，后续请求继续删。
-router.delete('/profiles/:id', (req, res) => {
+router.delete('/profiles/:id', async (req, res) => {
   const p = db.getProfile(req.params.id);
   if (!p) return res.status(404).json({ error: 'not found' });
   if (!guardProfile(res, req.identityUser, p, 'profile:manage')) return;
@@ -634,7 +634,15 @@ router.delete('/profiles/:id', (req, res) => {
   // 默认 false ＝ 沿用旧行为（只删库记录）。UI 上默认勾选，但服务端仍以此显式布尔为准。
   const deleteFiles = !!(req.body && req.body.deleteFiles === true);
   try {
-    if (browserManager.isRunning(req.params.id)) browserManager.close(req.params.id);
+    // C249：必须 **await** 关闭浏览器 —— `close()` 是 async（要关 context、杀进程树），
+    // 旧代码没 await ⇒ 浏览器还没退完就开始清盘 ⇒ 目录仍被占用
+    // ⇒ 回收站搬不动、回退逐文件删除又被批量门槛拦 ⇒ 报「删不掉」。
+    // 实测：删除一个正在运行的环境，286/310 文件失败。
+    if (browserManager.isRunning(req.params.id)) {
+      await browserManager.close(req.params.id);
+      // 给 Chrome 进程树一点退出时间（context.close 后子进程可能还占着目录锁）
+      await new Promise((r) => setTimeout(r, 400));
+    }
     try { vault.deleteProfileSecrets(req.params.id); }
     catch (e) { console.warn('[delete] vault 清理失败(已忽略):', e.message); }
     // 清盘必须在 db 删除之前：记录一旦消失，UI 就再也定位不到这个目录，删除失败只能退化成孤儿目录。
@@ -661,7 +669,13 @@ router.delete('/profiles/:id', (req, res) => {
         // C241：区分两种失败原因 —— 「文件真被占用」与「被安全批量门槛拦下」。
         // 旧实现一律报「可能仍被浏览器进程占用」，把安全策略问题说成了占用问题，
         // 用户于是去停浏览器（没用）—— 真因是单次删除文件数超过上限。
-        const bulk = /BULK|批量|CONFIRM_REQUIRED|SAFE_DELETE/i.test(msg);
+        // C248：⚠ 正则必须覆盖 safe-delete 的**实际消息形态**：
+        //   实测样本是 `[safe-delete] 操作失败: ERROR ...`（**连字符**），
+        //   而守卫的标记是 `[safe-delete][SAFE_DELETE_BULK_CONFIRM_REQUIRED]`
+        //   （safe-delete 连字符 + SAFE_DELETE 下划线两种形态都可能出现）。
+        //   旧正则只有 `SAFE_DELETE`（下划线）⇒ 连字符形态命中不了
+        //   ⇒ 批量拦截仍被误报成「浏览器占用」。两种写法都列上。
+        const bulk = /safe[-_]delete|BULK|批量|CONFIRM_REQUIRED|SAFE_DELETE/i.test(msg);
         console.warn('[delete] 本地数据目录清理失败:', msg);
         return res.status(409).json({
           ok: false,
