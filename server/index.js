@@ -31,9 +31,10 @@ const ipGeoResolve = require('./fp/ipGeo'); // C193：「基于 IP」解析唯�
 const { alignUaToEngine } = require('./fp/uaVersion'); // C198：UA 冻结格式对齐（与 launch 同一实现）
 const engineInfo = require('./engineInfo'); // C194：内核版本检测 / 定期检查 / 触发更新
 const { runIntegrityCheck } = require('./integrity');
+const profileIntegrity = require('./profileIntegrity'); // C250：体检编排策略层（可离线守护）
 const { runWorkflow } = require('./automation/engine');
 const { registrationTemplate, checkoutTemplate } = require('./automation/templates');
-const { checkProxy, checkProxyGeo, proxyCheckBudgetMs } = require('./proxyChecker');
+const { checkProxy, checkProxyGeo, proxyCheckBudgetMs, profileIntegrityBudgetMs } = require('./proxyChecker');
 const { requireAuth, assertStartupSecurity } = require('./auth');
 const identity = require('./identity'); // CAP-O1：User/Workspace/RBAC 身份层（叠加于机器级边界之上）
 const audit = require('./audit'); // CAP-O2：独立安全审计流
@@ -108,9 +109,18 @@ function auditReq(req, action, resourceType, resourceId, detail) {
 // browserManager.resolveLaunchIpGeo 无代理时**会解解析本机出口、失败则阻断启动**。
 // 同一语义两套行为 ⇒ 预览看到的和跑起来的是两个指纹（也正是「右侧各国乱跳」的来源）。
 // 现在两条路径统一委托 fp/ipGeo.js；本函数只保留「拿 geo」的旧签名，另暴露详细状态供 UI 明示。
-async function resolveIpGeoDetailed(override, proxy) {
+//
+// C250：opts.budgetMs —— 出口探测预算（毫秒）。「体检/预览」是用户主动点击的动作，
+// 代理不可用时不必拖满启动路径的 30s（实测「环境体检」单次点击耗时 38.5s，界面像卡死）。
+// 不传则用启动路径的默认预算（行为不变）。
+async function resolveIpGeoDetailed(override, proxy, opts) {
+  const o = opts || {};
   try {
-    return await ipGeoResolve.resolveForOverride(override, proxy, { strict: false, cache: true });
+    return await ipGeoResolve.resolveForOverride(override, proxy, {
+      strict: false,
+      cache: true,
+      budgetMs: o.budgetMs,
+    });
   } catch (e) {
     return { geo: null, status: 'unresolved', error: String(e.message || e).slice(0, 300), reason: 'exception', ip: null };
   }
@@ -421,41 +431,33 @@ router.get('/profiles/:id', async (req, res) => {
 });
 
 // Profile Integrity：按需体检（开发期排查"脏 Profile"，非阻塞）
+//
+// C250：本端点是**用户主动点击**的动作 ⇒ 出口探测用短预算（默认 12s，可由
+// FPB_PROFILE_INTEGRITY_BUDGET_MS 调整），不必拖满启动路径的 30s。
+// 编排逻辑抽到 server/profileIntegrity.js（可离线守护），本路由只做接线与权限。
 router.get('/profiles/:id/integrity', async (req, res) => {
   const p = db.getProfile(req.params.id);
   if (!p) return res.status(404).json({ error: 'not found' });
   if (!guardProfile(res, req.identityUser, p, 'profile:use')) return;
   try {
-    const mergedOverride = { os: p.os, browser: p.browser, ...p.fingerprintOverride };
-    const proxyForProfile = resolveProxy(p, db.getProxies());
-    const geoR = await resolveIpGeoDetailed(mergedOverride, proxyForProfile);
-    const ipGeo = geoR.geo;
-    // C201：ip 模式解析失败时禁止用「无 geo 再生」出随机假指纹充数——实证（2026-11-13）：
-    // 代理会话过期后体检面板显示 ja-JP/Australia/Sydney（随机 persona），而 profile 实际
-    // 运行态是 de-DE/Europe/Berlin，纯误导。回退到 profile 存储指纹（= 上次启动落地的
-    // 真实运行态，浅克隆防路由内 UA 对齐写穿存储对象）；从未启动过才允许再生（仅形状校验）。
-    // C201：仅「ip 模式下出口真解析失败」（status='unresolved'）才回退存储指纹；非 ip
-    // 模式（'not-needed'）保持再生语义——用户改设置未重启时体检面板应预览下次启动的值。
-    const fp = ipGeo
-      ? generateFingerprint(seedFromProfile(p), mergedOverride, ipGeo)
-      : (geoR.status === 'unresolved' && p.fingerprint
-        ? Object.assign({}, p.fingerprint)
-        : generateFingerprint(seedFromProfile(p), mergedOverride, null));
-    // C195：mode=ip 维度存在时 ipGeo 已解析（直接复用）；否则（custom/随机——恰是
-    // 出口↔指纹矛盾体检的核心场景）补一次「总是解析」的出口查询供比对。失败跳过该项。
-    let ipGeoForCheck = ipGeo;
-    if (!ipGeoForCheck) {
-      try {
-        ipGeoForCheck = (await ipGeoResolve.resolveEgressGeo(proxyForProfile, { strict: false, cache: true })).geo;
-      } catch (e) { ipGeoForCheck = null; }
-    }
-    // 镜像启动时的 UA 对齐，使报告反映真实运行态（C198：冻结格式，与 launch 同一实现）
-    const realVer = browserManager.getChromeVersion();
-    if (realVer && fp.userAgent && /Chrome\/\d+(\.\d+)*/.test(fp.userAgent)) {
-      fp.userAgent = alignUaToEngine(fp.userAgent, realVer);
-    }
-    const report = runIntegrityCheck(p, { fp, engineVersion: realVer, proxies: db.getProxies(), proxy: proxyForProfile, ipGeo: ipGeoForCheck });
-    res.json({ id: p.id, ...report });
+    const out = await profileIntegrity.runProfileIntegrity({
+      profile: p,
+      proxyForProfile: resolveProxy(p, db.getProxies()),
+      budgetMs: profileIntegrityBudgetMs(),
+      deps: {
+        resolveIpGeoDetailed,
+        resolveEgressGeo: (proxy, opts) => ipGeoResolve.resolveEgressGeo(proxy, opts),
+        generateFingerprint,
+        seedFromProfile,
+        alignUaToEngine,
+        runIntegrityCheck,
+        getChromeVersion: () => browserManager.getChromeVersion(),
+        proxies: db.getProxies(),
+      },
+    });
+    // C250：把出口解析的真实失败原因带回前端（凭据过期 / 不可达…），
+    // 否则用户只看到「出口 IP 地理未解析」这种无指向性的告警。
+    res.json({ id: p.id, ...out.report, ipGeoStatus: out.ipGeoStatus });
   } catch (e) {
     res.status(500).json({ ok: false, error: String(e.message || e).slice(0, 300) });
   }

@@ -858,6 +858,11 @@ export function ProfilesTab({ profiles, proxies, runtime, onAdd, onEdit, onLaunc
     try {
       const report = await api.profileIntegrity(p.id);
       setIntegrity({ id: p.id, name: p.name, report });
+      // C250：出口解析失败的真实原因（如代理凭据过期）直接告诉用户，
+      // 否则面板只有一句无指向性的「出口 IP 地理未解析」，用户不知道该换什么。
+      if (report && report.ipGeoStatus && report.ipGeoStatus.status === 'unresolved' && report.ipGeoStatus.error) {
+        notify('出口解析失败：' + report.ipGeoStatus.error, false);
+      }
     } catch (e) { notify(e.message, false); }
     finally { setCheckingId(null); }
   };

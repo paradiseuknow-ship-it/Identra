@@ -104,7 +104,9 @@ export const api = {
   updateTemplate: (id, b) => req('PUT', '/templates/' + id, b),
   deleteTemplate: (id) => req('DELETE', '/templates/' + id),
   checkTemplate: (id) => req('GET', '/templates/' + id + '/check'),
-  profileIntegrity: (id) => req('GET', '/profiles/' + id + '/integrity'),
+  // C250：体检加前端超时（服务端也有 12s 预算 + 出口解析失败快返），
+  // 保证按钮不会无限转圈 —— 服务端重启/网络异常时 fetch 可能既不成功也不失败。
+  profileIntegrity: (id) => req('GET', '/profiles/' + id + '/integrity', undefined, { timeoutMs: 30000 }),
 
   // settings（C14 运行时设置中心）
   getSettings: () => req('GET', '/settings'),

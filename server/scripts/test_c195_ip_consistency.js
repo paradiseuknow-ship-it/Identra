@@ -225,11 +225,20 @@ function stub(over) {
   has('C2 体检解析用 resolveEgressGeo', BM, 'ipGeoResolve.resolveEgressGeo(proxySourceOf(profile, proxies), { strict: false, cache: true })');
 
   // C3: index.js 按需体检端点传 ipGeo 且补解析
-  has('C3 index integrity 端点传 ipGeo', IDX, 'ipGeo: ipGeoForCheck');
-  has('C3b 端点补解析用 resolveEgressGeo', IDX, 'ipGeoResolve.resolveEgressGeo(proxyForProfile, { strict: false, cache: true })');
+  // C250：体检编排已抽到 server/profileIntegrity.js（可离线守护）——
+  // 端点只做接线，实质断言随之迁到策略层，但**语义强度不降**：
+  // 仍必须「传 ipGeo」「补解析走 resolveEgressGeo」「传 proxy」「仅 unresolved 回退存储指纹」。
+  const PI = fs.readFileSync(path.join(ROOT, 'profileIntegrity.js'), 'utf8');
+  has('C3 index integrity 端点传 ipGeo（策略层）', PI, 'ipGeo: ipGeoForCheck');
+  has('C3b 端点补解析用 resolveEgressGeo（策略层）', PI, 'resolveEgressGeo(proxyForProfile, { strict: false, cache: true');
   // C201：端点必须传 proxy（否则 fail-open 修复不生效）+ 解析失败回退存储指纹
-  has('C3c 端点传 proxy（C201）', IDX, 'proxies: db.getProxies(), proxy: proxyForProfile, ipGeo: ipGeoForCheck');
-  has('C3d 端点仅 unresolved 才回退存储指纹（浅克隆防写穿；not-needed 保持再生预览语义）', IDX, "geoR.status === 'unresolved' && p.fingerprint");
+  has('C3c 端点传 proxy（C201）', PI, 'proxy: proxyForProfile');
+  has('C3c2 端点传 proxies（C201）', PI, 'proxies: d.proxies');
+  has('C3d 端点仅 unresolved 才回退存储指纹（浅克隆防写穿；not-needed 保持再生预览语义）', PI, "geoR.status === 'unresolved' && profile.fingerprint");
+  // C250：端点接线到策略层（否则上面这些断言形同虚设）
+  has('C3e index 体检端点委托策略层', IDX, 'profileIntegrity.runProfileIntegrity(');
+  ok('C3f index 体检端点回传 ipGeoStatus',
+    IDX.includes('ipGeoStatus: out.ipGeoStatus'), '端点应回传出口解析状态与失败原因');
 
   // C4: 模板自检保持离线（不传 ipGeo、不做网络）
   const tplIdx = IDX.slice(IDX.indexOf("templateRouter.get('/templates/:id/check'"));

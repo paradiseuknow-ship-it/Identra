@@ -90,7 +90,9 @@ async function resolveForOverride(override, proxy, opts) {
 
   if (hasProxy) {
     try {
-      const r = await deps.getProxyEgressGeo(proxy);
+      // C250：预算可由调用方指定 —— 「体检/预览」这类用户主动点击的路径用短预算，
+      // 代理不可用时不必拖满启动路径的 30s。
+      const r = await deps.getProxyEgressGeo(proxy, { budgetMs: o.budgetMs });
       ip = r && r.ip ? r.ip : null;
       geo = r && r.geo ? r.geo : null;
       if (!ip) failure = { kind: 'proxy-no-ip', msg: '' };
@@ -102,7 +104,7 @@ async function resolveForOverride(override, proxy, opts) {
     // 无代理时**同样必须解析**：直连出口就是这个环境的真实 IP，「基于 IP」理应对齐它。
     // （旧预览实现此处直接返回 null ⇒ 静默随机，是本轮用户看到的"各国乱跳"来源。）
     try {
-      ip = await deps.getEgressIp(null);
+      ip = await deps.getEgressIp(null, { budgetMs: o.budgetMs });
       geo = ip ? await deps.lookupIp(ip) : null;
       if (geo) geo.ip = ip;
       if (!geo) failure = { kind: 'direct-fail', msg: '无法解析本机出口 IP 的地理位置' };

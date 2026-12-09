@@ -195,6 +195,19 @@ async function fetchEgressIpViaProxy(proxy, opts) {
   throw lastErr || new Error('proxy egress failed');
 }
 
+// C250：认证被拒的判定 —— 「凭据被服务端拒绝」与「协议不匹配 / 网络抖动」必须区分开：
+//   · Socks5 Authentication failed          ⇒ 服务端接受了认证方式、但拒绝了这组凭据
+//   · HTTP 407 Proxy Authentication Required ⇒ 同义（HTTP 代理侧凭据被拒）
+//   这两类是**确定性失败**：同一组凭据对同一个上游重试多少次都是同样结果
+//   ⇒ 不再重复消耗时间，直接把原因说给用户（凭据过期 / 填错）。
+//   反例（**不能**归入此类）：`no accepted authentication type`（服务端回 0xFF，
+//   即该端口不支持用户名密码认证）—— 那是协议不匹配，同端口的 HTTP 代理
+//   反而可能能用 ⇒ 必须继续回退。
+const AUTH_REJECTED_RE = /Socks5 Authentication failed|\b407\b|Proxy Authentication Required/i;
+function isAuthRejected(err) {
+  return AUTH_REJECTED_RE.test(String((err && err.message) || err || ''));
+}
+
 // 直连出口 IP 探测：多源回退（STEP 18 实证修复）——原单源 api.ipify.org 在部分网络（如 CN 直连）
 // 被连接重置，导致「基于 IP」指纹模式的直连分支恒失败；按可达性顺序多源回退，单请求 6s 超时防悬挂。
 const EGRESS_IP_SOURCES = [
@@ -218,15 +231,24 @@ function fetchJsonUrl(url, timeoutMs = 6000) {
 function parseEgressIp(body) {
   try { return JSON.parse(body).ip || null; } catch (e) { return null; }
 }
-async function fetchEgressIpDirect() {
+async function fetchEgressIpDirect(opts) {
+  // C250：直连探测也吃**总预算**（deadline）。
+  // 旧实现无预算：3 源 × 3 轮 × 6s ≈ 最坏 54s（探测源全不可达时）。
+  // 注释里声称的「整段探测有总预算」此前只对有代理的分支成立 ⇒ 直连分支是预算黑洞。
+  const o = opts || {};
+  const deadline = Number.isFinite(o.deadline) && o.deadline > 0 ? o.deadline : 0;
+  let lastErr = null;
   for (const src of EGRESS_IP_SOURCES) {
+    const remain = deadline ? deadline - Date.now() : 6000;
+    if (remain < 1000) break;   // 预算耗尽 ⇒ 不再发起新请求
     try {
-      const body = await fetchJsonUrl(src);
+      const body = await fetchJsonUrl(src, Math.min(6000, remain));
       const ip = parseEgressIp(body);
       if (ip) return body;
-    } catch (e) { /* 换下一个源 */ }
+    } catch (e) { lastErr = e; /* 换下一个源 */ }
   }
-  throw new Error('所有出口 IP 探测源均不可达: ' + EGRESS_IP_SOURCES.join(', '));
+  throw new Error('所有出口 IP 探测源均不可达: ' + EGRESS_IP_SOURCES.join(', ')
+    + (lastErr ? '（最后错误 ' + String(lastErr.message || lastErr) + '）' : ''));
 }
 
 // 解析出口公网 IP（带重试）。
@@ -237,15 +259,26 @@ async function getEgressIp(proxy, opts) {
   const o = opts || {};
   if (!proxy) {
     // 无代理：直连取本机出口
+    // C250：直连分支此前**没有任何预算** —— 3 轮 × 3 源 × 6s ≈ 最坏 54s，
+    // 注释里声称的「整段探测有总预算」只对有代理的分支成立。
+    // 现在直连分支共享同一份总预算（与代理分支一致，可用 opts.budgetMs 覆盖）。
+    const startedAt = Date.now();
+    const totalBudget = Number.isFinite(o.budgetMs) && o.budgetMs >= 3000
+      ? o.budgetMs
+      : egressBudgetMs();
+    const deadline = startedAt + totalBudget;
     let lastErr;
     for (let i = 0; i < 3; i++) {
+      const remain = deadline - Date.now();
+      if (remain < 1000) break;   // 预算耗尽 ⇒ 不再重试
       try {
-        const body = await fetchEgressIpDirect();
+        const body = await fetchEgressIpDirect({ deadline });
         const ip = JSON.parse(body).ip;
         if (ip) return ip;
       } catch (e) {
         lastErr = e;
-        await new Promise((r) => setTimeout(r, 800));
+        const left = deadline - Date.now();
+        if (left > 1000) await new Promise((r) => setTimeout(r, Math.min(800, left - 1000)));
       }
     }
     throw lastErr || new Error('无法解析出口 IP');
@@ -264,6 +297,7 @@ async function getEgressIp(proxy, opts) {
   const deadline = startedAt + totalBudget;
   const attempts = [];
   let lastErr = null;
+  let authRejected = false;   // C250：凭据被拒 ⇒ 确定性失败，不再重试
   for (const type of order) {
     for (let i = 0; i < 2; i++) {
       const remain = deadline - Date.now();
@@ -277,26 +311,39 @@ async function getEgressIp(proxy, opts) {
       } catch (e) {
         lastErr = e;
         attempts.push({ type, ms: Date.now() - attemptStart, err: String((e && e.message) || e) });
+        // C250：凭据被拒（Socks5 Authentication failed / HTTP 407）是**确定性失败** ——
+        // 同一组凭据对同一个上游重试多少次都是同样结果。实测（2026-12-09）三个环境的
+        // 代理凭据全部过期：旧实现仍跑满「2 协议 × 2 次」= 19s 才报「出口不可达」，
+        // 而「环境体检」端点还会**再探一遍** ⇒ 单次点击 38.5s，界面像卡死。
+        // 现在第一次见到凭据被拒就停，把时间还给用户，并把原因直接说清楚。
+        if (isAuthRejected(e)) { authRejected = true; break; }
         const left = deadline - Date.now();
         if (left > EGRESS_MIN_ATTEMPT_MS) {
           await new Promise((r) => setTimeout(r, Math.min(800, left - EGRESS_MIN_ATTEMPT_MS)));
         }
       }
     }
+    // C250：凭据被拒后不再换协议重试（同一凭据换协议一样会被拒）
+    if (authRejected) break;
   }
   const spent = Date.now() - startedAt;
   const detail = attempts.map((a) => a.type + ' ' + a.err).join('；') || '预算不足，未发起尝试';
   // 保留最后一条原始错误文案（如 'proxy connect timeout'），既有排障口径继续可检索。
-  const budgetErr = new Error('代理出口不可达（' + attempts.length + ' 次尝试 / ' + (spent / 1000).toFixed(1) + 's）：' + detail +
-    (lastErr && lastErr.message ? '；最后错误 ' + lastErr.message : ''));
+  const budgetErr = new Error(authRejected
+    ? '代理凭据被拒（' + detail + '）—— 账号/密码已过期或无效，请更新代理凭据后重试'
+    : '代理出口不可达（' + attempts.length + ' 次尝试 / ' + (spent / 1000).toFixed(1) + 's）：' + detail +
+      (lastErr && lastErr.message ? '；最后错误 ' + lastErr.message : ''));
   budgetErr.attempts = attempts;
   budgetErr.budgetMs = totalBudget;
+  budgetErr.authRejected = authRejected;
   throw budgetErr;
 }
 
 // 出口 IP + 地理位置（时区/语言/经纬度），供"基于 IP"指纹使用。稳定、不依赖再起浏览器。
-async function getProxyEgressGeo(proxy) {
-  const ip = await getEgressIp(proxy);  const geo = await lookupIp(ip);
+// C250：接受 opts.budgetMs —— 「体检/预览」这类**用户主动点击**的路径用短预算，
+// 避免代理不可用时整段探测拖满 30s（进而让界面看起来像卡死）。
+async function getProxyEgressGeo(proxy, opts) {
+  const ip = await getEgressIp(proxy, opts);  const geo = await lookupIp(ip);
   if (geo) geo.ip = ip;
   return { ip, geo };
 }
@@ -309,6 +356,15 @@ const PROXY_CHECK_BUDGET_MS = 12 * 1000;
 function proxyCheckBudgetMs() {
   const v = Number(process.env.FPB_PROXY_CHECK_BUDGET_MS);
   return Number.isFinite(v) && v >= 3000 ? v : PROXY_CHECK_BUDGET_MS;
+}
+
+// C250：「环境体检」端点的出口探测预算（默认 12s，FPB_PROFILE_INTEGRITY_BUDGET_MS 可调）。
+// 与「检测」按钮同口径：两者都是**用户主动点一下**的即时反馈，不是启动流程。
+// 启动路径仍用 30s（不动既有排障语义）。
+const PROFILE_INTEGRITY_BUDGET_MS = 12 * 1000;
+function profileIntegrityBudgetMs() {
+  const v = Number(process.env.FPB_PROFILE_INTEGRITY_BUDGET_MS);
+  return Number.isFinite(v) && v >= 3000 ? v : PROFILE_INTEGRITY_BUDGET_MS;
 }
 
 // 自动识别代理实际可用协议。很多端口同时监听 HTTP/SOCKS5，但 SOCKS5 TCP 转发可能不可用，
@@ -422,4 +478,4 @@ async function resolveProxyType(proxy) {
   return preferred; // 都连不通则沿用用户所选
 }
 
-module.exports = { checkProxy, checkProxyGeo, getEgressIp, getProxyEgressGeo, resolveProxyType, waitForConnect, socksProxyInfo, egressBudgetMs, proxyCheckBudgetMs, detectProxyProtocol, tlsOver };
+module.exports = { checkProxy, checkProxyGeo, getEgressIp, getProxyEgressGeo, resolveProxyType, waitForConnect, socksProxyInfo, egressBudgetMs, proxyCheckBudgetMs, profileIntegrityBudgetMs, detectProxyProtocol, tlsOver, isAuthRejected };
