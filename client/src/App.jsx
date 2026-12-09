@@ -988,7 +988,7 @@ function ProfileCard({ p, rt, fmtUptime, onView, onStop, onExportCookies, onLaun
     : (waitedSec < 15 ? '正在拉起浏览器内核' : '代理出口解析较慢，仍在进行（未超时）');
   // C254：预热回执的文案/配色/是否脉冲，全部由纯函数翻译（可离线守护）。
   // 传 p.running 是为了咬住「浏览器已停止却仍说进行中」这一症状；launching 期间不判中断。
-  const warmupView = warmupCardView(warmupState, { browserRunning: !!p.running, launching });
+  const warmupView = warmupCardView(warmupState, { browserRunning: !!p.running, launching, now: Date.now() });
   return (
     <div className={`card card-hover p-4 ${p.running ? 'border-emerald-900/40' : ''} ${launching ? 'border-sky-900/50' : ''}`}>
       <div className="flex items-start justify-between">

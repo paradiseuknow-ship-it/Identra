@@ -144,7 +144,10 @@ async function launchAttachedChrome(userDataDir, launchOpts, options) {
   // C220：外部显式要求了 CDP 端口就沿用（外部脚本要接管同一个端口）；否则临时分配。
   const port = normalizeCdpPort(o.port) || await pickFreePort();
   const args = buildAttachArgs(userDataDir, launchOpts, port);
-  const child = require('child_process').execFile(exe, args, () => {});
+  // C255：windowsHide 必须显式给。Chrome 是 GUI 程序本身不建控制台，但**选项缺失时
+  // Node 走默认（CREATE_NEW_CONSOLE 语义由系统决定）**，在无控制台的父进程里就可能闪出黑框；
+  // 给上就是零成本、行为确定的写法（同族缺陷见 killPid / listChromeProcesses / getChromeVersion）。
+  const child = require('child_process').execFile(exe, args, { windowsHide: true }, () => {});
   const ready = await waitCdpEndpoint(port, Number(process.env.FPB_ATTACH_WAIT_MS) || 20000);
   if (!ready) {
     try { child.kill(); } catch (e) {}
@@ -342,7 +345,10 @@ function getChromeVersion() {
   const cmd = `powershell -NoProfile -Command "(Get-Item '${SYSTEM_CHROME.replace(/'/g, "''")}').VersionInfo.ProductVersion"`;
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      const out = execSync(cmd, { encoding: 'utf8', timeout: 8000, stdio: ['pipe', 'pipe', 'pipe'] });
+      // C255：powershell 是控制台程序 —— 不给 windowsHide 就会在桌面闪一个黑框。
+      // 本函数在启动清理 / 僵尸扫描（默认 5 分钟一次）/ 删除环境时都会被调用，
+      // 于是「黑框反复弹出」有个固定节奏：**每一次系统命令就是一次弹窗**。
+      const out = execSync(cmd, { encoding: 'utf8', timeout: 8000, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
       const m = (out || '').trim().match(/^(\d+\.\d+\.\d+\.\d+)/);
       if (m) { _chromeVerCache = m[1]; _chromeVerStamp = stamp; return _chromeVerCache; }
     } catch (e) {
@@ -2508,7 +2514,9 @@ function killPid(pid, recursiveTree) {
   if (!Number.isInteger(n) || n <= 0) return false;
   const flags = recursiveTree ? '/F /T' : '/F';
   try {
-    execSync('taskkill ' + flags + ' /PID ' + n + ' 2>nul', { stdio: 'ignore', timeout: 5000 });
+    // C255：`execSync('taskkill …')` 会经由 cmd.exe 执行 ⇒ 不隐藏就闪黑框。
+    // 停止环境 / 删除环境 / 清孤儿进程都会走到这里，是弹窗最密集的一条路径。
+    execSync('taskkill ' + flags + ' /PID ' + n + ' 2>nul', { stdio: 'ignore', timeout: 5000, windowsHide: true });
     return true;
   } catch (e) {
     // C245：taskkill 对**已不存在的进程**返回 exit 128（"找不到进程"）。
@@ -2531,8 +2539,10 @@ function listChromeProcesses() {
     const script =
       'Get-CimInstance Win32_Process -Filter "Name=\'chrome.exe\'" | ' +
       'Select-Object ProcessId,CommandLine | ConvertTo-Json -Compress';
+    // C255：这是「黑框反复弹」的头号来源 —— 僵尸扫描默认每 5 分钟一次，
+    // 每次都 spawnSync 一个 powershell；没有 windowsHide 就等于每 5 分钟弹一个黑框。
     const r = spawnSync('powershell', ['-NoProfile', '-Command', script], {
-      encoding: 'utf8', timeout: 15000, stdio: ['pipe', 'pipe', 'pipe'],
+      encoding: 'utf8', timeout: 15000, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
     });
     const out = ((r && r.stdout) || '').trim();
     if (!out) return [];

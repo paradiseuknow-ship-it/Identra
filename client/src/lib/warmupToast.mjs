@@ -50,12 +50,32 @@ function warmupProgress(w) {
   return ' · ' + w.doneSites + '/' + w.totalSites + ' 站';
 }
 
+// C255：终态回执要带**发生时间**。
+// 理由（用户 2026-12-10 反馈「还没修复完」）：卡片上留着上一条「养 Cookie 已完成 · 9/9 站」，
+// 但那是两小时前的事 —— 不带时间的终态看起来就像「此刻的状态」。事实没变，是"何时"丢了。
+// 这里只做**陈述**，不做「过期就不显示」的猜测（历史结果本身有价值，隐藏等于另一种失真）。
+export function relTimeShort(ms, now) {
+  const t = Number(ms);
+  if (!Number.isFinite(t) || t <= 0) return '';
+  const base = Number.isFinite(Number(now)) && Number(now) > 0 ? Number(now) : Date.now();
+  const d = Math.max(0, base - t);
+  if (d < 60 * 1000) return '刚刚';
+  const mins = Math.floor(d / 60000);
+  if (mins < 60) return mins + ' 分钟前';
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) return hours + ' 小时前';
+  return Math.floor(hours / 24) + ' 天前';
+}
+
 export function warmupCardView(w, opts) {
   if (!w || !w.status) return null;
   const o = opts || {};
   const launching = o.launching === true;
   // 缺省视为「浏览器在跑」：调用方没给就绝不自作主张说中断（宁可少说，不可乱说）
   const browserRunning = o.browserRunning === false ? false : true;
+  // C255：终态统一追加发生时间 —— 历史结果必须能一眼看出是「何时」，不能伪装成当前状态
+  const when = relTimeShort(w.finishedAt, o.now);
+  const suffix = when ? ' · ' + when : '';
 
   if (w.status === 'running' || w.status === 'starting' || w.status === 'queued') {
     if (!launching && !browserRunning) {
@@ -91,7 +111,7 @@ export function warmupCardView(w, opts) {
     }
     return {
       kind: 'done',
-      label: '养 Cookie 已完成' + (ratio ? ' · ' + ratio : ''),
+      label: '养 Cookie 已完成' + (ratio ? ' · ' + ratio : '') + suffix,
       detail: parts.length ? parts.join('｜') : null,
       tone: 'emerald',
       pulse: false,
@@ -100,17 +120,17 @@ export function warmupCardView(w, opts) {
 
   if (w.status === 'skipped') {
     if (w.skipKind === 'mature') {
-      return { kind: 'skipped_mature', label: '已成熟 · 本轮跳过预热', detail: w.reason || null, tone: 'emerald', pulse: false };
+      return { kind: 'skipped_mature', label: '已成熟 · 本轮跳过预热' + suffix, detail: w.reason || null, tone: 'emerald', pulse: false };
     }
-    return { kind: 'skipped', label: '养 Cookie 已跳过', detail: w.reason || '环境不满足条件', tone: 'slate', pulse: false };
+    return { kind: 'skipped', label: '养 Cookie 已跳过' + suffix, detail: w.reason || '环境不满足条件', tone: 'slate', pulse: false };
   }
 
   if (w.status === 'failed') {
-    return { kind: 'failed', label: '养 Cookie 未完成', detail: w.reason || '未知原因', tone: 'rose', pulse: false };
+    return { kind: 'failed', label: '养 Cookie 未完成' + suffix, detail: w.reason || '未知原因', tone: 'rose', pulse: false };
   }
 
   if (w.status === 'cancelled') {
-    return { kind: 'cancelled', label: '养 Cookie 已取消', detail: w.reason || (browserRunning ? null : '浏览器已停止'), tone: 'slate', pulse: false };
+    return { kind: 'cancelled', label: '养 Cookie 已取消' + suffix, detail: w.reason || (browserRunning ? null : '浏览器已停止'), tone: 'slate', pulse: false };
   }
 
   return null;
