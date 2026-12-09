@@ -959,7 +959,10 @@ browserRouter.post('/browser/:id/launch', async (req, res) => {
     // status='running' 后轮询 GET /browser/:id/warmup 即可（start 内部幂等）。
     let warmupState = warmup.status(p.id);
     if (autoWarmup) {
-      warmup.start(p, { cdpPort: (cdp && cdp.port) || cdpPort, sites: body.warmupSites })
+      // C240：自动预热允许「未达标就续跑」——最多 3 批（9 站），达标即停，
+      // 已访问过的站不重复访问（避免同一环境反复访问同一批站的机械规律）。
+      // 手动点「养 Cookie」**不续跑**（那是用户明确要的一轮，见下方 source:'manual'）。
+      warmup.start(p, { cdpPort: (cdp && cdp.port) || cdpPort, sites: body.warmupSites, maxBatches: 3 })
         .then((st) => { warmupState = st; })
         .catch((e) => console.warn('[warmup] 拉起失败（已忽略，不影响启动）:', e && e.message));
       warmupState = (warmupState && warmupState.status === 'running') ? warmupState : { status: 'starting', running: true };

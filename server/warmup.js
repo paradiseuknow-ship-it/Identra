@@ -353,6 +353,11 @@ function normalizeResult(report) {
     // 必须单独成一种终态，否则产品侧会把正常的跳过报成 failed。
     skippedMature: report.skippedMature === true,
     matureCheck: report.matureCheck || null,
+    // C240：结束时的成熟度判定 + 批次 + 饱和标记。旧实现把「跑完配额」和「真的养到位了」
+    // 都写成「预热完成」，用户看到「3/3 站成功」却只有 36 条 cookie 时无法判断问题在哪。
+    matureAfter: report.matureAfter || null,
+    batches: Number(report.batches) || 0,
+    saturated: report.saturated === true,
     country: report.country || null,
     countryRequested: report.countryRequested || null,
     exit: summary
@@ -423,6 +428,12 @@ function resultHtml(profileId, state) {
         : (ok
             ? (r && r.okSites === r.totalSites ? '✅ Cookie 预热完成' : '✅ Cookie 预热完成（部分站点跳过）')
             : '⚠️ Cookie 预热未完成'));
+  // C240：跑完配额 ≠ 养到位了。未达标时标题必须说清楚，否则用户看到「3/3 站成功」
+  // 却只有 36 条 cookie 时，会以为是自己操作有问题（真实反馈原话：「预热也没达标就结束了」）。
+  const ma = r && r.matureAfter ? r.matureAfter : null;
+  const th = (ma && ma.threshold) || (r && r.matureCheck && r.matureCheck.threshold) || { cookies: 100, domains: 30 };
+  const reached = ma ? ma.mature === true : true;
+  const titleReached = reached ? title : (ok ? '⚠️ Cookie 预热完成（尚未达标）' : title);
   const headline = autoOff
     ? (autoOffDefault
         ? '该功能默认关闭 · 需要时可在「系统设置 → Cookie 养成」开启，或在此环境手动点「养 Cookie」'
@@ -486,6 +497,21 @@ function resultHtml(profileId, state) {
         : '<div class="row"><span class="k">指纹自检</span><span class="v bad">检测到漂移：' + esc(Object.keys(r.fingerprintDrift || {}).join('、')) + '</span></div>')
     : '';
 
+  // C240：成熟度进度行 —— 「离达标还差多少」必须一眼可见。
+  // 旧实现只显示「Cookie 总量 0 → 36」，用户要自己拿 100/30 这个阈值去比，
+  // 于是把「还没养够」误当成「产品坏了 / 我操作有问题」。
+  const progressRow = (ma && !matureSkip)
+    ? '<div class="row"><span class="k">成熟度</span><span class="v' + (reached ? ' ok' : ' bad') + '">'
+      + (ma.cookies || 0) + '/' + th.cookies + ' cookie · ' + (ma.domains || 0) + '/' + th.domains + ' 域名 · '
+      + (reached
+        ? '已达标 ✓'
+        : '还差 ' + Math.max(0, th.cookies - (ma.cookies || 0)) + ' 条 cookie / '
+          + Math.max(0, th.domains - (ma.domains || 0)) + ' 个域名')
+      + (r && r.batches > 1 ? '（跑了 ' + r.batches + ' 批）' : '')
+      + (r && r.saturated ? '（该站点池已接近饱和，继续跑也难涨）' : '')
+      + '</span></div>'
+    : '';
+
   const reasonLine = state.reason
     ? '<div class="warn">' + esc(state.reason) + '</div>'
     : '';
@@ -517,8 +543,9 @@ function resultHtml(profileId, state) {
     + 'color:#fbbf24;font-size:12.5px;line-height:1.6}'
     + '.tip{margin-top:16px;font-size:12px;color:#64748b;line-height:1.6}'
     + '</style></head><body><div class="card">'
-    + '<h1>' + title + '</h1><div class="sub">环境 ' + esc(profileId) + ' · ' + esc(headline) + ' · 出口 ' + esc(exitLine) + '</div>'
+    + '<h1>' + titleReached + '</h1><div class="sub">环境 ' + esc(profileId) + ' · ' + esc(headline) + ' · 出口 ' + esc(exitLine) + '</div>'
     + '<div class="row"><span class="k">快照时间</span><span class="v">' + esc(snapTime) + '</span></div>'
+    + progressRow
     + (r && !matureSkip
         ? '<div class="stats">'
           + '<div class="stat"><b class="' + (r.cookieDelta > 0 ? 'ok' : '') + '">' + (r.cookieDelta >= 0 ? '+' : '') + r.cookieDelta + '</b><span>Cookie 净增</span></div>'
@@ -758,6 +785,17 @@ async function start(profile, opts = {}) {
     '--json-out', state.jsonOut,
   ];
   if (cdpPort) args.push('--cdp-port', String(cdpPort));
+  // C240：把该环境「对外应当呈现的时区」告诉预热脚本。
+  // 根因：预热脚本接管时，Playwright 会对新建页面发一次 Emulation.setTimezoneOverride，
+  // 取的是**宿主系统时区**（Asia/Shanghai），把产品按出口 IP 设好的 Europe/Berlin 覆盖掉
+  // ⇒ 预热期间页面时区=上海、出口 IP=德国，站点一眼看出矛盾；
+  // 且「接管前后指纹自检」必然报 timezone 漂移（before 采在初始文档=上海，after 采在导航后=柏林）。
+  // 脚本拿到正确值后会在采样/浏览前用 CDP 覆写回去（后发覆盖 Playwright 那次）。
+  const profileTz = profile && profile.fingerprint && profile.fingerprint.timezone;
+  if (profileTz) args.push('--timezone', String(profileTz));
+  // C240：达标续跑的批数上限（1 = 只跑一批）。自动预热传 3；手动「养 Cookie」不传（默认 1）。
+  const maxBatches = Math.max(1, Math.min(3, num(opts.maxBatches) || 1));
+  args.push('--max-batches', String(maxBatches));
   // C222：--force 跳过「环境已成熟」检查（环境重置 / 长期闲置唤醒 / 手动补一轮）。
   // 默认不带 —— 自动预热的第一原则是「没必要时不要动」。
   if (opts.force) args.push('--force');

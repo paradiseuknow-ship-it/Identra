@@ -58,7 +58,21 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--profile", default=cfg.PROFILE_ID, help="要预热的环境 ID")
     p.add_argument("--api-key", default=cfg.API_KEY, help="Identra token 模式下必填")
     p.add_argument("--cdp-port", type=int, default=cfg.CDP_PORT, help="Identra 用：CDP 调试端口")
+    # C240：这个环境应当对外呈现的时区（由调用方按 profile 指纹传入，如 Europe/Berlin）。
+    # 为什么必须显式传：接管浏览器时，Playwright 自己会发一次 Emulation.setTimezoneOverride，
+    # 取的是**宿主系统时区**（Asia/Shanghai），把产品按出口 IP 设好的 Europe/Berlin 覆盖掉。
+    # 结果＝预热期间页面时区=上海、出口 IP=德国，站点一眼看出矛盾；
+    # 且「接管前后指纹自检」必然报 timezone 漂移（before 采在初始文档=上海，after 采在导航后=柏林）。
+    # 传进来后本脚本会用 CDP 把时区覆写回正确值（后发覆盖 Playwright 那次）。
+    p.add_argument("--timezone", default=None,
+                   help="该环境应对外呈现的时区（如 Europe/Berlin）；给定则接管后强制覆写")
     p.add_argument("--sites", type=int, default=None, help="本轮访问站数（默认 3~4 随机）")
+    # C240：达标续跑的批数上限。**默认 1 = 不续跑**（保持既有语义不变）；
+    # 产品内自动预热传 3 —— 一批没达标就再补一批，最多 3 批（9 站）。
+    # 为什么需要：站点产出差异极大（实测 wetter.com 一站 +127 cookie/+53 域名，
+    # tagesschau 一站 +8/+2），固定 3 站常常离 100/30 还差很远，界面却写「预热完成」。
+    p.add_argument("--max-batches", type=int, default=cfg.MAX_WARMUP_BATCHES,
+                   help="最多跑几批（1=只跑一批；>1 时未达标会续跑，已访问过的站不再重复）")
     # C222：语区 → 国家池。旧值 de/intl/all 保留兼容（de⇒DE，intl/all⇒GLOBAL）。
     p.add_argument("--locale", default=cfg.LOCALE_GROUP,
                    choices=["auto", "DE", "FR", "US", "IT", "GLOBAL", "de", "intl", "all"],
@@ -97,6 +111,36 @@ def weighted_sample(pool: List[sites_mod.Site], k: int) -> List[sites_mod.Site]:
                 picked.append(items.pop(i))
                 break
     return picked
+
+
+# C240：CDP session 必须保持引用 —— Playwright 不会自动 detach，但对象被回收后
+# emulation override 可能随之失效（override 随 DevTools session 存活）。
+_CDP_SESSIONS: List[Any] = []
+
+
+def apply_timezone_override(page, tz: Optional[str]) -> bool:
+    """接管后把页面时区强制覆写回该环境的正确值（出口 IP 所在时区）。
+
+    C240 根因：Playwright 接管（connectOverCDP）时会对新建页面发一次
+    Emulation.setTimezoneOverride，取的是**宿主系统时区**（Asia/Shanghai），
+    把产品按出口 IP 设好的 Europe/Berlin 覆盖掉 ⇒
+      · 预热期间页面时区=上海、出口 IP=德国 ⇒ 站点可直接看出时区/IP 不符；
+      · 「接管前后指纹自检」必然报 timezone 漂移（before 采在初始文档=上海，
+        after 采在导航后的新文档=柏林）——这是**假漂移**，但背后那个不一致是真的。
+    这里在采样与浏览之前再发一次正确值（后发覆盖前发）。
+
+    注意：**不要 detach** —— CDP 的 emulation override 随 DevTools session 存活。
+    """
+    if not tz:
+        return False
+    try:
+        cdp = page.context.new_cdp_session(page)
+        cdp.send("Emulation.setTimezoneOverride", {"timezoneId": tz})
+        _CDP_SESSIONS.append(cdp)   # 保持引用，别被回收
+        return True
+    except Exception as e:  # noqa: BLE001 —— 覆写失败只降级，不该中断预热
+        print(f"[warn] 时区覆写失败（{tz}）：{type(e).__name__}: {e}")
+        return False
 
 
 def resolve_group(locale: str, launch_meta: Dict[str, Any]) -> str:
@@ -236,6 +280,9 @@ def main() -> int:
     outcomes: List[warmup.SiteOutcome] = []
     fp_before: Dict[str, Any] = {}
     fp_after: Dict[str, Any] = {}
+    tz_applied = False
+    batches_run = 0     # C240：实际跑了几批（达标续跑）
+    saturated = False   # C240：是否因新增域名枯竭而提前停
     snap_before: Dict[str, Any] = {}
     snap_after: Dict[str, Any] = {}
     # C222：成熟度判定结果 + 「是否因成熟而跳过」——报告与产品侧都靠这两个字段
@@ -255,6 +302,12 @@ def main() -> int:
             ctx = browser_mod.pick_context(br)
             print(f"\n已接管浏览器 Chrome/{version}（contexts={len(br.contexts)}）—— 指纹与代理沿用启动时的配置")
             page, page_created = browser_mod.open_work_page(ctx, reuse_first=args.reuse_tab)
+            # C240：先纠正时区，再采样 —— 否则 before 会采到 Playwright 覆盖出来的
+            # 宿主系统时区（Asia/Shanghai），把「页面时区与出口 IP 不符」这个真问题
+            # 伪装成一次「指纹漂移」。
+            tz_applied = apply_timezone_override(page, args.timezone)
+            if args.timezone:
+                print(f"时区覆写：{args.timezone} · {'已生效' if tz_applied else '失败（继续但不修正）'}")
             fp_before = browser_mod.fingerprint_snapshot(page)
             snap_before = warmup.cookie_snapshot(ctx)
             print(f"任务前 Cookie：{snap_before['total']} 条 / {len(snap_before['domains'])} 个域名")
@@ -288,21 +341,39 @@ def main() -> int:
             else:
                 if mature and args.force:
                     print(f"\n⚠️ 环境已成熟（{cookie_total} 条 / {domain_total} 域名），但指定了 --force ⇒ 强制执行预热")
-                # ---------- 3. 选站（出口国家池 + 三类别覆盖 + 乱序）----------
-                n = args.sites if args.sites else random.randint(*cfg.SITES_PER_RUN)
-                chosen = sites_mod.pick_sites(pool, n)
-                cat_stat = "、".join(
-                    f"{c}={sum(1 for s in chosen if s.category == c)}" for c in ("news", "shop", "tool")
-                )
-                print(f"国家池 {country}（请求 {want_country}）| 本轮 {len(chosen)} 站："
-                      + "、".join(f"{s.name}[{s.category}]" for s in chosen))
-                print(f"  类别覆盖 {cat_stat}")
-                if country != str(want_country).upper():
-                    print(f"  注：{want_country} 未配置站点池，已回退 GLOBAL")
+                # ---------- 3~4. 选站 + 逐站浏览（按批次；未达标可续跑）----------
+                # C240：旧实现是「抽 n 个站 → 跑完就结束」，而站点产出差异极大
+                # （实测 wetter.com 一站 +127 cookie/+53 域名；tagesschau 一站 +8/+2），
+                # 于是常常 3 站跑完离 100/30 还差很远，界面却写「Cookie 预热完成」。
+                # 现在：一批跑完重数，未达标且仍有增量就再补一批（**排除已访问过的站** ——
+                # 同一环境反复访问同一批站会形成机械规律，是风险信号而不是收益）；
+                # 增量枯竭（新增域名 < 2）判定「该池已饱和」提前停；批数上限兜底。
+                visited_urls: set = set()
+                batch = 0
+                batches_run = 0
+                saturated = False
+                max_batches = max(1, int(args.max_batches or 1))
+                prev_domains = domain_total
+                while True:
+                    batch += 1
+                    n = args.sites if args.sites else random.randint(*cfg.SITES_PER_RUN)
+                    chosen = sites_mod.pick_sites(pool, n, exclude=visited_urls)
+                    if not chosen:
+                        if batch > 1:
+                            print("\n（站点池里已无可用的新站 ⇒ 停止续跑）")
+                        break
+                    cat_stat = "、".join(
+                        f"{c}={sum(1 for s in chosen if s.category == c)}" for c in ("news", "shop", "tool")
+                    )
+                    print(f"国家池 {country}（请求 {want_country}）| 第 {batch}/{max_batches} 批 {len(chosen)} 站："
+                          + "、".join(f"{s.name}[{s.category}]" for s in chosen))
+                    print(f"  类别覆盖 {cat_stat}")
+                    if country != str(want_country).upper():
+                        print(f"  注：{want_country} 未配置站点池，已回退 GLOBAL")
 
-                # ---------- 4. 逐站浏览 ----------
+                # ---------- 4. 逐站浏览（本批） ----------
                 for idx, site in enumerate(chosen, 1):
-                    print(f"\n({idx}/{len(chosen)}) {site.name} → {site.url}")
+                    print(f"\n(第{batch}批 {idx}/{len(chosen)}) {site.name} → {site.url}")
                     t1 = time.time()
                     try:
                         outcome = warmup.browse_site(page, ctx, site)
@@ -310,6 +381,7 @@ def main() -> int:
                         outcome = warmup.SiteOutcome(name=site.name, url=site.url, group=site.group,
                                                      ok=False, reason=f"未预期异常: {type(e).__name__}: {e}")
                     outcomes.append(outcome)
+                    visited_urls.add(site.url)
                     _print_row(outcome)
                     if args.shot and outcome.ok:
                         try:
@@ -318,6 +390,25 @@ def main() -> int:
                             print(f"           截图 {os.path.basename(path)}")
                         except Exception:
                             pass
+                    batches_run = batch
+
+                    if batch >= max_batches:
+                        break
+                    # 本批之后重数：达标就停；没有增量就停（该池已饱和）
+                    snap_mid = warmup.cookie_snapshot(ctx)
+                    dom_mid = len(snap_mid["domains"])
+                    v_mid = sites_mod.is_mature(snap_mid["total"], dom_mid, force=True, th=th)
+                    if v_mid["mature"]:
+                        print(f"\n  → 本批后：{snap_mid['total']} 条 / {dom_mid} 域名 · 已达标 ✓ 停止续跑")
+                        break
+                    need_c = max(0, th["cookies"] - snap_mid["total"])
+                    need_d = max(0, th["domains"] - dom_mid)
+                    print(f"\n  → 本批后：{snap_mid['total']} 条 / {dom_mid} 域名 · 还差 {need_c} 条 cookie / {need_d} 个域名")
+                    if dom_mid - prev_domains < 2:
+                        print("  → 新增域名已枯竭（该国家池接近饱和）⇒ 停止续跑")
+                        saturated = True
+                        break
+                    prev_domains = dom_mid
 
                 # ---------- 5. 收尾：读最终状态，关掉任务专用标签页 ----------
                 fp_after = browser_mod.fingerprint_snapshot(page)
@@ -350,6 +441,15 @@ def main() -> int:
     if skipped_mature and snap_before and not snap_after:
         snap_after = dict(snap_before)
     drift = _fp_drift(fp_before, fp_after)
+    # C240：结束时的成熟度判定（是否真的达标）+ 跑了几批 + 是否因饱和而停。
+    # 有了它，调用方才能区分「跑完配额」与「真的养到位了」—— 旧实现两者都叫「完成」，
+    # 于是用户看到「3/3 站成功」却只有 36 条 cookie，以为是自己操作有问题。
+    mature_after = sites_mod.is_mature(
+        snap_after.get("total", 0), len(snap_after.get("domains", set())), force=True, th=th)
+    if skipped_mature:
+        mature_after = dict(mature_after)
+        mature_after["mature"] = True
+        mature_after["skipped"] = True
     new_cookie_total = snap_after.get("total", 0) - snap_before.get("total", 0)
     new_domains = sorted(snap_after.get("domains", set()) - snap_before.get("domains", set()))
 
@@ -387,7 +487,14 @@ def main() -> int:
         "skippedMature": skipped_mature,
         "force": bool(args.force),
         "env": adapter.launch_meta,
-        "fingerprint": {"before": fp_before, "after": fp_after, "drift": drift},
+        "fingerprint": {"before": fp_before, "after": fp_after, "drift": drift,
+                        # C240：记录是否纠正过时区，便于事后判断「自检报漂移」是真漂移还是采样问题
+                        "timezoneApplied": bool(tz_applied),
+                        "timezoneRequested": args.timezone},
+        # C240：达标状态 + 批次 + 饱和标记 —— 调用方据此显示「已达标 / 还差多少」
+        "matureAfter": mature_after,
+        "batches": batches_run,
+        "saturated": saturated,
         "cookies": {
             "before": snap_before.get("total", 0),
             "after": snap_after.get("total", 0),

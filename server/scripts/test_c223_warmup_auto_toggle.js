@@ -288,8 +288,10 @@ const P = (id) => ({ id, name: id });
   // ★ 本套件最核心的一条：开关关着时绝不挑 CDP 端口
   ok('C5 ★开关关 ⇒ 不挑 CDP 调试端口（端口只为外部接管服务）',
     /if\s*\(autoWarmup\s*&&\s*!cdpPort\)\s*\{[\s\S]{0,400}ensureCdpPort/.test(launchSeg), 'missing guard');
+  // C240：原断言用 \s* 连接 if 与 warmup.start，中间一加注释就红（语义未变）。
+  // 放宽到「同一 if 块内 400 字符内出现 warmup.start(」—— 仍严格要求它是 autoWarmup 分支。
   ok('C6 预热只在 autoWarmup 为真时拉起',
-    /if\s*\(autoWarmup\)\s*\{\s*warmup\.start\(/.test(launchSeg), 'missing');
+    /if\s*\(autoWarmup\)\s*\{[\s\S]{0,400}?warmup\.start\(/.test(launchSeg), 'missing');
   ok('C7 响应回传 warmupAuto（前端据此说明）', /res\.json\(\{[^}]*warmupAuto: autoState\.auto/.test(launchSeg), 'missing');
   ok('C8 审计区分「全局关」与「单环境关」', /warmupAutoEnabled: autoState\.auto/.test(launchSeg), 'missing');
   ok('C9 审计记录本次是否自动预热', /warmup: autoWarmup \? 'auto' : 'off'/.test(launchSeg), 'missing');

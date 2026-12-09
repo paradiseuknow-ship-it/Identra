@@ -21,7 +21,7 @@ import json
 import os
 import random
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sites_config.json")
 
@@ -193,12 +193,17 @@ def _weighted_one(cands: List[Site], rng: random.Random) -> Site:
     return cands[-1]
 
 
-def pick_sites(pool: List[Site], n: int, rng: Optional[random.Random] = None) -> List[Site]:
+def pick_sites(pool: List[Site], n: int, rng: Optional[random.Random] = None,
+               exclude: Optional[Set[str]] = None) -> List[Site]:
     """从池中抽 n 个站：先按类别轮转各取一个（n>=3 时覆盖 news/shop/tool），
     剩余名额加权补足，最后**打乱顺序**。
 
     为什么先分类别：真实用户不会「连看 3 个新闻站」；三类各一更接近自然轨迹，
     也让不同环境之间的序列天然不重合。
+
+    C240：exclude 是**续跑批次**用的 —— 达标续跑时不能重复访问同一批站
+    （同一环境反复访问同一批站会形成机械规律，是风险信号而不是收益）。
+    被排除的站若让池子抽不满，会自然少抽几个而不是重复。
     """
     rng = rng or random
     pool = [s for s in pool if s and s.url]
@@ -214,7 +219,8 @@ def pick_sites(pool: List[Site], n: int, rng: Optional[random.Random] = None) ->
     used = set()
 
     def take(cands: List[Site]) -> None:
-        cands = [s for s in cands if s.url not in used]
+        cands = [s for s in cands
+                 if s.url not in used and not (exclude and s.url in exclude)]
         if not cands:
             return
         s = _weighted_one(cands, rng)
@@ -232,7 +238,7 @@ def pick_sites(pool: List[Site], n: int, rng: Optional[random.Random] = None) ->
     guard = 0
     while len(picked) < n and guard < 100:
         guard += 1
-        rest = [s for s in pool if s.url not in used]
+        rest = [s for s in pool if s.url not in used and not (exclude and s.url in exclude)]
         if not rest:
             break
         take(rest)
