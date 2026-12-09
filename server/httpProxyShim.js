@@ -33,7 +33,12 @@ function connectUpstream(upstreamAddr, hopProxy, timeout = 15000) {
     const socket = new net.Socket();
     const fail = (err) => { try { socket.destroy(); } catch (e) {} reject(err); };
     if (!hopProxy) {
-      socket.once('connect', () => resolve(socket));
+      // C252：无 hop 分支同样必须有连接超时。旧实现只挂 connect/error —— 上游若
+      // SYN 黑洞（防火墙上静默丢包/机房 IP 被过滤），会一直挂到 OS 级 TCP 超时
+      // （Windows 实测 ≈21s），期间每个 CONNECT 都卡着 ⇒ 用户看到「代理明明可用
+      // 但页面一直转圈」。有 hop 的分支本来就有 15s 超时，此处补齐一致性。
+      socket.setTimeout(timeout, () => fail(new Error('upstream connect timeout ' + timeout + 'ms')));
+      socket.once('connect', () => { socket.setTimeout(0); resolve(socket); });
       socket.once('error', fail);
       socket.connect(Number(upstreamAddr.port), upstreamAddr.host);
       return;
@@ -58,13 +63,27 @@ function startHttpShim(upstream, options = {}) {
     ? 'Basic ' + Buffer.from(`${upstream.username || ''}:${upstream.password || ''}`).toString('base64')
     : null;
   const maxAttempts = 3;
+  // C252：连接超时可配置（默认 15000 = 生产既有行为不变）。守护测试需要一个
+  // 可缩短的窗口来断言「黑洞上游会快速失败而不是挂到 OS TCP 超时」。
+  const connectTimeout = Number(options.connectTimeout) > 0 ? Number(options.connectTimeout) : 15000;
 
   // ---- 普通 HTTP 请求（http:// 站点：绝对 URI 的 GET/POST/...）----
   // 直接接管客户端 socket，把上游返回的原始 HTTP 响应字节透传回去。
   function handlePlainRequest(req) {
     const clientSocket = req.socket;
+    // C252：客户端 socket（以及 req 自身）的 'error' 必须**在本函数第一行**挂上。
+    // 旧实现直到 connectUpstream 成功之后才挂 —— 而在 await ＋ 最多 3 次退避重试
+    // 期间（死上游恰是本 shim 的目标场景）浏览器取消请求会让 socket 收到
+    // ECONNRESET，无人监听 ⇒ 未捕获 'error' ⇒ **整个进程崩**（C64 l1 子进程
+    // exit=1 无输出、后端跑 15m 后静默 exit 1 且日志无堆栈，同一根因）。
+    let aborted = false;
+    clientSocket.on('error', () => { aborted = true; });
+    req.on('error', () => { aborted = true; });
     const tryOnce = (attempt, hop) => {
-      connectUpstream(upstreamAddr, hop).then((up) => {
+      if (aborted) { try { clientSocket.destroy(); } catch (e) {} return; }
+      connectUpstream(upstreamAddr, hop, connectTimeout).then((up) => {
+        // C252：等待/重试期间客户端已断开 ⇒ 立刻释放上游，不再转发
+        if (aborted) { try { up.destroy(); } catch (e) {} return; }
         // 原样重建请求行 + 请求头，附上代理认证
         let head = `${req.method} ${req.url} HTTP/1.1\r\n`;
         for (const [k, v] of Object.entries(req.headers)) {
@@ -110,8 +129,21 @@ function startHttpShim(upstream, options = {}) {
       return;
     }
 
+    // C252：clientSocket 的 'error' 必须在**进入本分支的第一行**挂上。
+    // 旧实现直到隧道建立成功（原 160 行）才挂，而在 connectUpstream 的 await
+    // ＋ 最多 3 次退避重试期间（死上游正是本 shim 的目标场景）浏览器取消/关 tab
+    // 会让 clientSocket 收到 ECONNRESET，无人监听 ⇒ 未捕获 'error' ⇒ **整个后端
+    // 进程崩**（实证：C64 l1 子进程 exit=1 无 CHILD_RESULT；后端运行 15m22s 后
+    // 静默 exit 1 且日志无任何堆栈）。
+    let aborted = false;
+    clientSocket.on('error', () => { aborted = true; });
+
     function tryOnce(attempt, hop) {
-      connectUpstream(upstreamAddr, hop).then((upstreamSocket) => {
+      if (aborted) { try { clientSocket.destroy(); } catch (e) {} return; }
+      connectUpstream(upstreamAddr, hop, connectTimeout).then((upstreamSocket) => {
+        // C252：等待期间客户端已断开 ⇒ 直接释放刚建好的上游，不写 CONNECT（否则
+        // 会在死连接上白等响应，还可能把 200 头写进已销毁的 socket）。
+        if (aborted) { try { upstreamSocket.destroy(); } catch (e) {} return; }
         const connectReq = `CONNECT ${targetHost}:${targetPort} HTTP/1.1\r\n` +
           `Host: ${targetHost}:${targetPort}\r\n` +
           `Proxy-Connection: keep-alive\r\n` +

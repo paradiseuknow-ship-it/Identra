@@ -164,6 +164,15 @@ const mkProfile = (id) => ({
         FPB_ROOT: ROOT,
         FPB_DATA_DIR: path.join(tmpData, phase),
         FPB_ALLOW_EPHEMERAL_KEY: '1',
+        // ★ C252 夹具修正：本套件 monkeypatch 的是 `launchPersistentContext`，
+        // 而 C230 之后**默认启动路径已改为「自建 spawn + connectOverCDP 接管」**
+        // —— 默认模式下该 monkeypatch 根本不被调用（实测 launchCalls=0，
+        // 且会真起 Chrome：日志 `[launch] CDP 接管模式启动成功`）。于是本套件
+        // 在默认模式下退化成「真起浏览器 + 按 fake context 断言」⇒ 必红，且
+        // 每次跑都真的拉起一个 Chrome。它自述「零真实浏览器零外网」的前提只有
+        // 在 pw 模式下成立 ⇒ 必须显式锁定，行为零改动（P1/P2/P3/P4 语义与
+        // 生产默认模式无关，测的是 launch() 的去重与失败清理契约）。
+        FPB_LAUNCH_MODE: 'pw',
         // 明确禁用 native 二进制 gate（isC2..C6 全 false → fake context 免 CDP）
         FPB_NATIVE_CHROME: '',
       },

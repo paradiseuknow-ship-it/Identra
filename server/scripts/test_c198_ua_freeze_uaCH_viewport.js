@@ -18,6 +18,11 @@ const SERVER = _pathC198.join(__dirname, '..');
 const read = (p) => _fsC198.readFileSync(_pathC198.join(SERVER, p), 'utf8');
 const BM = read('browserManager.js');
 const IDX = read('index.js');
+// C250：体检编排已从 index.js 抽到 profileIntegrity.js（可离线守护）。UA 对齐的消费点随之
+// 搬到策略层 ⇒ 断言锚点跟着搬，但**强度不降反升**：仍要求「两处都走单一实现」，并新增
+// 「index 必须把 alignUaToEngine 真注入 deps」——只验策略层字样会漏掉「注入为空 ⇒ 运行时
+// d.alignUaToEngine 是 undefined」这一整类断链。
+const PI = read('profileIntegrity.js');
 const INJ = read('fp/inject.js');
 
 let pass = 0, fail = 0;
@@ -46,7 +51,11 @@ console.log('== B 源断言：三消费点接线 ==');
 {
   chk('B1 launch 对齐走单一实现', BM.includes('alignUaToEngine(fp.userAgent, realVer)'));
   chk('B2 launch 无全版本注入残留', !BM.includes("'Chrome/' + realVer"));
-  chk('B3 index 两处对齐走单一实现', IDX.includes('alignUaToEngine(fp.userAgent, realVer)') && IDX.includes('alignUaToEngine(fp.userAgent, engineVersion)'));
+  chk('B3 两处对齐走单一实现（index 预览 + profileIntegrity 体检）',
+    IDX.includes('alignUaToEngine(fp.userAgent, engineVersion)') &&
+    PI.includes('alignUaToEngine(fp.userAgent, realVer)'));
+  chk('B3b index 把 alignUaToEngine 真注入 deps（防 undefined 断链）',
+    IDX.includes('alignUaToEngine,') && IDX.includes("require('./fp/uaVersion')"));
   chk('B4 index 无全版本注入残留', !IDX.includes("'Chrome/' + realVer") && !IDX.includes("'Chrome/' + engineVersion"));
   chk('B5 inject secure-context 守卫', INJ.includes('if (brands && nativeUaDataRef)'));
   chk('B6 inject native HEV 提示表含三高熵值', INJ.includes("getHighEntropyValues(['fullVersionList', 'platformVersion', 'uaFullVersion'])"));
