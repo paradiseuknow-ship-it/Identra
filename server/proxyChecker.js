@@ -150,10 +150,32 @@ async function fetchEgressIpViaProxy(proxy, opts) {
     { port: 443, useTls: true },
     { port: 80, useTls: false },
   ];
-  // C228：单次尝试的时间预算按策略数均分，最低 1.5s（低于此值基本不可能握手成功）。
-  const perStrategyMs = Math.max(1500, Math.floor((o.budgetMs || EGRESS_ATTEMPT_MS) / strategies.length));
+  // C228：单次尝试有独立预算（EGRESS_ATTEMPT_MS），外层还有总 deadline 兜底。
+  // C256：**阶段预算按真实延迟结构分配** —— 旧实现把 attempt 预算按策略数硬均分后再
+  // 拿同一个数当「socks 握手 / TLS / HTTP GET」三段超时，是「把慢误判成死」的根因：
+  //   真机（2026-12-11，环境 666，出口 91.32.53.244 德国）分层实测：
+  //     TCP 到代理 0.43s → SOCKS5 应答 05 02 → 认证 01 00 → CONNECT 05 00 全链路 2.7s
+  //     curl 经该代理取出口 IP：http 3.71s / https 4.07s
+  //   三段延迟**极不均衡**：握手占 3–4s，TLS+GET 合计 < 1.5s。
+  //   旧式 8000/2 = 4000ms 正好切在握手延迟的波动区间 ⇒ 一个**可用**的代理被反复
+  //   判成「代理出口不可达」，用户因此反复换 IP（换多少个都同样被判死）。
+  // 现在：握手拿策略预算的主份额，TLS 与 GET 用「策略截止时间的剩余量」，
+  // 既不碎片化也不突破 attempt 预算（strategyMs 上限 = attemptBudget）。
+  const attemptBudget = o.budgetMs || EGRESS_ATTEMPT_MS;
+  // C256：attempt 级截止时间 —— 两个策略**共享**它，否则策略 2 会按 0.8×attemptBudget
+  // 重新开一份预算（真机实测：给 9000ms 预算却跑了 12816ms，超预算 3.8s）。
+  const attemptDeadline = Date.now() + attemptBudget;
   let lastErr;
   for (const s of strategies) {
+    const remainAttempt = attemptDeadline - Date.now();
+    // 剩余不足以再做一次有意义的手握 ⇒ 不再开新策略（宁可快速说清，不拖满）。
+    if (remainAttempt < 1500) break;
+    // C256：握手占策略预算的主份额（80%）。80 明文策略无 TLS，握手就是全部成本；
+    // 443 策略给 TLS/GET 留 20%（实测该段 < 1.5s，够用）。上限同时受 attempt 截止约束。
+    const strategyMs = Math.max(1500, Math.min(Math.floor(attemptBudget * 0.8), remainAttempt));
+    const strategyDeadline = Date.now() + strategyMs;
+    // 到策略截止的剩余量；兜底 1200ms 以免下游拿到 0/负值直接失败。
+    const leftMs = () => Math.max(1200, strategyDeadline - Date.now());
     // C58：本策略内创建的所有 socket 记账，失败路径统一销毁（旧实现从不销毁 → 悬挂泄漏）
     let conn = null;
     let socksSock = null;
@@ -164,27 +186,27 @@ async function fetchEgressIpViaProxy(proxy, opts) {
           proxy: socksProxyInfo(parts),
           command: 'connect',
           destination: { host: IPIFY.host, port: s.port },
-          timeout: perStrategyMs,
+          timeout: leftMs(),
         });
         socksSock = info.socket;
-        // C246：握手超时跟随本次策略的预算（否则默认 8s 会超出剩余预算）
-        tlsSock = s.useTls ? await tlsOver(info.socket, IPIFY.host, perStrategyMs) : null;
+        // C246/C256：TLS 与 GET 只吃策略截止后的剩余，不再各拿满额。
+        tlsSock = s.useTls ? await tlsOver(info.socket, IPIFY.host, leftMs()) : null;
         const sock = tlsSock || info.socket;
-        return await httpGetOverSocket(sock, IPIFY.host, IPIFY.path, perStrategyMs);
+        return await httpGetOverSocket(sock, IPIFY.host, IPIFY.path, leftMs());
       }
 
       // HTTP / HTTPS 代理：CONNECT 隧道，再（可选）TLS + GET
       conn = net.connect(parts.port, parts.host);
       await new Promise((res, rej) => {
         // C228：TCP 建连本身也要有上限，否则「SYN 无人应答」会把整个预算吃光。
-        conn.setTimeout(perStrategyMs, () => rej(new Error('proxy tcp connect timeout')));
+        conn.setTimeout(leftMs(), () => rej(new Error('proxy tcp connect timeout')));
         conn.once('connect', res);
         conn.once('error', rej);
       });
       conn.write(`CONNECT ${IPIFY.host}:${s.port} HTTP/1.1\r\nHost: ${IPIFY.host}\r\n${authHeader}\r\n`);
-      await waitForConnect(conn, /HTTP\/1\.[01] 200/, perStrategyMs);
-      tlsSock = s.useTls ? await tlsOver(conn, IPIFY.host, perStrategyMs) : null;
-      return await httpGetOverSocket(tlsSock || conn, IPIFY.host, IPIFY.path, perStrategyMs);
+      await waitForConnect(conn, /HTTP\/1\.[01] 200/, leftMs());
+      tlsSock = s.useTls ? await tlsOver(conn, IPIFY.host, leftMs()) : null;
+      return await httpGetOverSocket(tlsSock || conn, IPIFY.host, IPIFY.path, leftMs());
     } catch (e) {
       lastErr = e;
       destroyQuietly(tlsSock);

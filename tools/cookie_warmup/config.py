@@ -80,6 +80,23 @@ MAX_WARMUP_BATCHES = 1
 PAGE_TIMEOUT_MS = 30_000        # 页面加载超时（单站失败只跳过，不中断整体）
 PAGE_GOTO_WAIT_UNTIL = "domcontentloaded"   # SPA 用 load 会长时间空等
 
+# --------------------------------------------------------------------------
+# C256 就绪门：**全新环境首启**时 Chrome 有一段不可用窗口 —— 实测（同一出口 IP）
+#   已有 profile 再启动：3/3 站 200（首站 83s）
+#   全新 profile 首启  ：3/3 站各 30.0s TimeoutError，cookie 0→0，域名 0→0
+#   同一环境 3 分钟后  ：3/3 站可达（10.3s / 5.0s / 4.5s）
+# 也就是「IP 没问题、预热逻辑没问题，是首启那一刻浏览器还拿不到任何响应」。
+# 旧实现直接开跑并把结果写成「代理不可达」，把用户引向换 IP 的错误方向。
+# 现在：正式计时前先做一次「真实目标站的 commit 级探测」，能拿到响应才开始，
+# 拿不到就等（有上限、有进度、不静默）。对任何成因（首启初始化 / 上游拥塞 /
+# 代理抖动）都有效，且不依赖具体机制成立。
+# --------------------------------------------------------------------------
+READY_BUDGET_S = float(os.getenv("CW_READY_BUDGET_S", "150"))   # 就绪门总等待上限（秒）
+READY_PROBE_TIMEOUT_MS = int(os.getenv("CW_READY_PROBE_TIMEOUT_MS", "8000"))  # 单次探测超时
+READY_RETRY_GAP_S = float(os.getenv("CW_READY_RETRY_GAP_S", "3"))  # 两次探测间隔
+# 就绪门通过后，单站首次导航仍超时的话再补一次（站点级抖动，与首启窗口无关）
+SITE_NAV_RETRIES = int(os.getenv("CW_SITE_NAV_RETRIES", "1"))
+
 READ_PAUSE = (3.0, 8.0)         # 每站「阅读」主停顿（秒）
 PAUSE_AFTER_CONSENT = (1.0, 2.5)
 PAUSE_AFTER_CLICK = (2.0, 5.0)

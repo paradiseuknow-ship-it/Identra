@@ -289,6 +289,9 @@ def main() -> int:
     # 区分「跑完 0 站」与「本来就该跳过」。
     mature_check: Dict[str, Any] = {}
     skipped_mature = False
+    # C256：首启就绪门的结果（空 = 本次没走到正式浏览）。写进报告，供事后归因：
+    # 「就绪探测失败」和「就绪了但个别站超时」是两种完全不同的事，不能都写成「代理不可达」。
+    ready_gate: Dict[str, Any] = {}
     # 选站只在「不跳过」的分支里发生；报告里要引用，所以先占位（None = 本次未选站）
     country: Optional[str] = None
     want_country: Optional[str] = None
@@ -371,6 +374,29 @@ def main() -> int:
                     if country != str(want_country).upper():
                         print(f"  注：{want_country} 未配置站点池，已回退 GLOBAL")
 
+                    # ---------- 3.5 首启就绪门（C256） ----------
+                    # 只在第一次正式浏览前做。用它挡掉「全新 profile 首启后约 90s 内
+                    # 浏览器拿不到任何响应」这段窗口 —— 否则 3 站会各撞 30s 超时，
+                    # 报告还会写成「代理不可达」，把用户引到「换 IP」的错误方向。
+                    if not ready_gate:
+                        probe_url = chosen[0].url
+                        print(f"\n网络就绪探测：{probe_url}")
+                        print("  （全新环境首启时浏览器可能有一段不可用窗口；先探测可通，再开始计时）")
+
+                        def _on_wait(waited, tries, err):
+                            print(f"  等待浏览器网络就绪… 已等 {waited:.0f}s（第 {tries} 次失败：{err}）")
+
+                        ready_gate = warmup.wait_network_ready(page, probe_url, on_wait=_on_wait)
+                        if ready_gate["ok"]:
+                            print(f"  就绪：{ready_gate['waitedS']}s / {ready_gate['tries']} 次探测 ⇒ 开始正式浏览")
+                        else:
+                            print(
+                                f"  ⚠ 未就绪：已等 {ready_gate['waitedS']}s / {ready_gate['tries']} 次探测，"
+                                f"最近错误 {ready_gate['lastError']}"
+                            )
+                            print("    仍会继续尝试浏览，但本批大概率全失败；这只说明「此刻浏览器拿不到响应」，"
+                                  "不是「出口 IP 坏了」的证据。")
+
                     # ---------- 4. 逐站浏览（本批） ----------
                     for idx, site in enumerate(chosen, 1):
                         print(f"\n(第{batch}批 {idx}/{len(chosen)}) {site.name} → {site.url}")
@@ -392,10 +418,20 @@ def main() -> int:
                                 pass
                     batches_run = batch
 
-                    # 护栏①：本批一个站都没成功（代理不可达 / 全部秒失败）⇒ 立即停。
-                    # 没有产出时继续续跑只是白烧代理流量（且曾在缩进写错时表现为疯狂空转）。
+                    # 护栏①：本批一个站都没成功 ⇒ 立即停（没有产出时继续续跑只是白烧代理流量）。
+                    # C256：归因必须看证据 —— 旧文案一律写「代理不可达」，而实测显示同一出口 IP
+                    # 换个时间/换个已有 profile 就 3/3 站可达；真正常见的成因是首启不可用窗口。
+                    # 现在按「就绪探测过没过」分两档说，并明确标注这不是「IP 坏了」的证据。
                     if not any(o.ok for o in outcomes[-len(chosen):] if o):
-                        print("  → 本批 0 站成功（代理不可达或全部失败）⇒ 停止续跑")
+                        gate = ready_gate or {}
+                        if gate.get("ok"):
+                            print("  → 本批 0 站成功（就绪探测已通过，但本批每站仍导航失败）⇒ 停止续跑")
+                            print("    诊断：探测时刻网络是通的 ⇒ 更像站点级拦截/拥塞，不是「出口 IP 全不可用」。")
+                        else:
+                            print(f"  → 本批 0 站成功（就绪探测也未通过：等 {gate.get('waitedS', '?')}s / "
+                                  f"{gate.get('tries', '?')} 次仍无响应）⇒ 停止续跑")
+                            print("    诊断：浏览器在这一时段拿不到任何响应（首启窗口 / 上游拥塞），"
+                                  "不代表该 IP 永久不可用 —— 先重试一次再考虑换 IP。")
                         break
                     # 护栏②：累计访问站点数封顶（防止任何异常情况下的无限访问）。
                     if len(visited_urls) >= 12:
@@ -468,6 +504,11 @@ def main() -> int:
         print(f"结果：已成熟，本次未访问任何站点（{len(outcomes)} 站）；如需强制：--force")
     else:
         print(f"完成：{ok_count}/{len(outcomes)} 站成功")
+        if ready_gate and not ready_gate.get("ok"):
+            print(f"注：正式浏览前的就绪探测未通过（等 {ready_gate.get('waitedS')}s / "
+                  f"{ready_gate.get('tries')} 次，最近 {ready_gate.get('lastError')}）")
+            print("    ⇒ 本批失败属于「浏览器此刻拿不到任何响应」（首启窗口 / 上游拥塞）。")
+            print("    ⇒ 请稍后重试一次再判断出口是否可用；不要据此认定 IP 不可用。")
     if snap_after:
         print(f"Cookie：{snap_before.get('total', 0)} → {snap_after.get('total', 0)}"
               f"（净增 {new_cookie_total}）｜域名：{len(snap_before.get('domains', set()))} → "
@@ -513,6 +554,9 @@ def main() -> int:
             "newDomains": new_domains[:100],
         },
         "sites": [o.to_dict() for o in outcomes],
+        # C256：首启就绪门结果（空对象 = 本次没走到正式浏览，例如成熟跳过）。
+        # 事后归因靠它区分「浏览器此刻拿不到响应」与「个别站点超时」。
+        "readyGate": ready_gate,
         "keepOpen": args.keep_open,
     }
     report_path = os.path.join(cfg.LOG_DIR, f"warmup_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json")

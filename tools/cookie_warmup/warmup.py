@@ -200,6 +200,42 @@ def _click_one_link(page, context, site_url: str, outcome: SiteOutcome) -> bool:
     return False
 
 
+def wait_network_ready(page, probe_url: str, budget_s: float = None, on_wait=None) -> Dict[str, Any]:
+    """C256 首启就绪门：反复用**真实目标站**做 commit 级探测，直到浏览器能拿到响应。
+
+    为什么需要它（实测，同一出口 IP 91.32.53.244）：
+      · 已有 profile 再启动 → 3/3 站 200（首站 83s）；
+      · 全新 profile 首启   → 3/3 站各 30.0s TimeoutError，cookie 0→0；
+      · 同一环境 3 分钟后   → 3/3 站可达（10.3s / 5.0s / 4.5s）。
+    旧实现把这段窗口的必然失败写成「代理不可达」，等于把用户推向「换 IP」这个错误方向。
+
+    判据是「拿到 HTTP 响应」（wait_until='commit'），不是「页面渲染完成」——
+    首启期连首字节都拿不到，commit 足以区分「通/不通」，且不会被广告资源拖住。
+
+    返回 {ok, waitedS, tries, lastError}，由调用方决定怎么展示（绝不静默）。
+    """
+    budget = float(budget_s if budget_s is not None else cfg.READY_BUDGET_S)
+    per_try = int(cfg.READY_PROBE_TIMEOUT_MS)
+    gap = float(cfg.READY_RETRY_GAP_S)
+    started = time.time()
+    deadline = started + budget
+    tries = 0
+    last_err = ""
+    while True:
+        tries += 1
+        try:
+            page.goto(probe_url, timeout=per_try, wait_until="commit")
+            return {"ok": True, "waitedS": round(time.time() - started, 1), "tries": tries, "lastError": ""}
+        except Exception as e:  # noqa: BLE001 —— 探测本身绝不向上抛
+            last_err = type(e).__name__
+            waited = time.time() - started
+            if waited + gap >= deadline:
+                return {"ok": False, "waitedS": round(waited, 1), "tries": tries, "lastError": last_err}
+            if on_wait:
+                on_wait(waited, tries, last_err)
+            time.sleep(gap)
+
+
 def browse_site(page, context, site) -> SiteOutcome:
     """浏览单个站点。任何异常都在本层转成 ok=False，绝不向上抛（保证整体不中断）。"""
     outcome = SiteOutcome(name=site.name, url=site.url, group=site.group)
@@ -212,17 +248,32 @@ def browse_site(page, context, site) -> SiteOutcome:
     outcome.cookies_before = before["total"]
     outcome.domains_before = len(before["domains"])
 
-    try:
-        resp = page.goto(site.url, timeout=cfg.PAGE_TIMEOUT_MS, wait_until=cfg.PAGE_GOTO_WAIT_UNTIL)
-        outcome.http_status = getattr(resp, "status", 0) or 0
-        if outcome.http_status >= 400:
-            outcome.notes.append(f"HTTP {outcome.http_status}")
+    # C256：就绪门已把「首启不可用窗口」挡在外面了，但站点级抖动仍会让某站首跳超时。
+    # 补一次重试（同一 URL、同样预算），仍然失败才算这一站失败 —— 「一次超时就判死」
+    # 会让报告把偶发拥塞说成「全部失败」。
+    nav_err = None
+    attempts = 1 + max(0, int(cfg.SITE_NAV_RETRIES))
+    for attempt in range(attempts):
         try:
-            outcome.title = (page.title() or "")[:80]
-        except Exception:
-            outcome.title = ""
-    except Exception as e:  # noqa: BLE001 —— 单站失败必须吞掉
-        outcome.reason = f"导航失败: {type(e).__name__}"
+            resp = page.goto(site.url, timeout=cfg.PAGE_TIMEOUT_MS, wait_until=cfg.PAGE_GOTO_WAIT_UNTIL)
+            nav_err = None
+            outcome.http_status = getattr(resp, "status", 0) or 0
+            if outcome.http_status >= 400:
+                outcome.notes.append(f"HTTP {outcome.http_status}")
+            try:
+                outcome.title = (page.title() or "")[:80]
+            except Exception:
+                outcome.title = ""
+            if attempt > 0:
+                outcome.notes.append(f"第 {attempt + 1} 次导航成功（首次 {nav_err or '失败'}）")
+            break
+        except Exception as e:  # noqa: BLE001 —— 单站失败必须吞掉
+            nav_err = type(e).__name__
+            if attempt + 1 < attempts:
+                outcome.notes.append(f"导航第 {attempt + 1} 次失败（{nav_err}）⇒ 重试")
+                time.sleep(2)
+    if nav_err is not None:
+        outcome.reason = f"导航失败: {nav_err}"
         outcome.seconds = time.time() - started
         outcome.cookies_after = outcome.cookies_before
         outcome.domains_after = outcome.domains_before
