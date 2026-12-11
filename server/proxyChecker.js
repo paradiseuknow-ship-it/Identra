@@ -225,9 +225,36 @@ async function fetchEgressIpViaProxy(proxy, opts) {
 //   反例（**不能**归入此类）：`no accepted authentication type`（服务端回 0xFF，
 //   即该端口不支持用户名密码认证）—— 那是协议不匹配，同端口的 HTTP 代理
 //   反而可能能用 ⇒ 必须继续回退。
-const AUTH_REJECTED_RE = /Socks5 Authentication failed|\b407\b|Proxy Authentication Required/i;
+// C257：把「凭据被拒」与「服务端应答异常」拆成**互不覆盖**的三类证据。
+//   旧实现是**单条正则**，把「SOCKS5 认证失败」与「HTTP 407」并成同一类判据 ——
+//   于是只要某次尝试的消息里出现 407，整个探测结论就被定成「账号/密码已过期」，
+//   即使 SOCKS5 侧的证据明明是「协议应答异常」。
+//   真机反例（2026-12-11，环境 AAA888，代理 151.246.214.106:6812）：
+//     · SOCKS5 认证**明确通过**（服务端回 `01 00`，对照填错凭证则回 `01 01`）
+//     · 但隧道阶段服务端回非标准应答（版本字节 `01` 而非 `05`）⇒ socks 库抛
+//       `internal error (this should not happen)` / `Socket closed`
+//     · 同一端口改用 HTTP CONNECT 打，回 `407`
+//   旧判据把这三条合并成「凭据过期」，而用户换账号/换 IP 全部无效（认证本来是通的）。
+//   ⇒ 判据必须建在**证据属于哪一层**上，而不是「消息里出现过 407」。
+const SOCKS_AUTH_REJECTED_RE = /Socks5 Authentication failed/i;
+const HTTP_AUTH_REJECTED_RE = /\b407\b|Proxy Authentication Required/i;
+// 服务端给了非标准/异常应答、对端直接关闭，或**明确拒绝建立隧道**：
+// 这些都是「代理主机活着、认证可能已通过、但这一实例转发不了」的形状，
+// 不是凭据问题（凭据错的话服务端会走规范的认证拒绝路径，见上面 01 01 对照），
+// 也不是「不可达」（TCP 明明通了）。
+const PROTOCOL_ANOMALY_RE = /SocksClient internal error|Socket closed|no accepted authentication type|proxy rejected connection|CONNECT rejected(?!.*\b407\b)/i;
+
+function attemptKind(err) {
+  const s = String((err && err.message) || err || '');
+  if (SOCKS_AUTH_REJECTED_RE.test(s)) return 'socks_auth_rejected';
+  if (HTTP_AUTH_REJECTED_RE.test(s)) return 'http_auth_rejected';
+  if (PROTOCOL_ANOMALY_RE.test(s)) return 'protocol_anomaly';
+  return 'unreachable';
+}
 function isAuthRejected(err) {
-  return AUTH_REJECTED_RE.test(String((err && err.message) || err || ''));
+  // 保留旧名字给「立即停止重试」用：只有**确定性**的凭据拒绝才算。
+  const k = attemptKind(err);
+  return k === 'socks_auth_rejected' || k === 'http_auth_rejected';
 }
 
 // 直连出口 IP 探测：多源回退（STEP 18 实证修复）——原单源 api.ipify.org 在部分网络（如 CN 直连）
@@ -320,6 +347,9 @@ async function getEgressIp(proxy, opts) {
   const attempts = [];
   let lastErr = null;
   let authRejected = false;   // C250：凭据被拒 ⇒ 确定性失败，不再重试
+  // C257：一旦出现过「协议异常」证据，后面的 407 就不能再单独断定「凭据过期」——
+  // 否则会用后一条 HTTP 分支的 407 覆盖先前 SOCKS5 分支的「认证通过但隧道异常」。
+  let sawProtocolAnomaly = false;
   for (const type of order) {
     for (let i = 0; i < 2; i++) {
       const remain = deadline - Date.now();
@@ -329,16 +359,24 @@ async function getEgressIp(proxy, opts) {
         const body = await fetchEgressIpViaProxy({ ...proxy, type }, { budgetMs: Math.min(remain, EGRESS_ATTEMPT_MS) });
         const ip = JSON.parse(body).ip;
         if (ip) return ip;
-        attempts.push({ type, ms: Date.now() - attemptStart, err: '返回体无 ip 字段' });
+        attempts.push({ type, ms: Date.now() - attemptStart, err: '返回体无 ip 字段', kind: 'no_ip_field' });
       } catch (e) {
         lastErr = e;
-        attempts.push({ type, ms: Date.now() - attemptStart, err: String((e && e.message) || e) });
+        const kind = attemptKind(e);
+        attempts.push({ type, ms: Date.now() - attemptStart, err: String((e && e.message) || e), kind });
+        if (kind === 'protocol_anomaly') sawProtocolAnomaly = true;
         // C250：凭据被拒（Socks5 Authentication failed / HTTP 407）是**确定性失败** ——
         // 同一组凭据对同一个上游重试多少次都是同样结果。实测（2026-12-09）三个环境的
         // 代理凭据全部过期：旧实现仍跑满「2 协议 × 2 次」= 19s 才报「出口不可达」，
         // 而「环境体检」端点还会**再探一遍** ⇒ 单次点击 38.5s，界面像卡死。
         // 现在第一次见到凭据被拒就停，把时间还给用户，并把原因直接说清楚。
-        if (isAuthRejected(e)) { authRejected = true; break; }
+        // C257：早停条件必须是**确定性凭据证据** —— SOCKS5 认证失败无条件算；
+        // HTTP 407 只在「此前没有任何协议异常证据」时才算（否则那 407 更可能是
+        // 同一实例在另一协议栈上的连带表现，不能据此让用户去改密码）。
+        // 仍委托 isAuthRejected（唯一实现）做「是否属于凭据类拒绝」的初筛。
+        const deterministicReject = isAuthRejected(e)
+          && (kind === 'socks_auth_rejected' || !sawProtocolAnomaly);
+        if (deterministicReject) { authRejected = true; break; }
         const left = deadline - Date.now();
         if (left > EGRESS_MIN_ATTEMPT_MS) {
           await new Promise((r) => setTimeout(r, Math.min(800, left - EGRESS_MIN_ATTEMPT_MS)));
@@ -350,14 +388,37 @@ async function getEgressIp(proxy, opts) {
   }
   const spent = Date.now() - startedAt;
   const detail = attempts.map((a) => a.type + ' ' + a.err).join('；') || '预算不足，未发起尝试';
+  const kinds = attempts.map((a) => a.kind);
+  // C257：结论按**证据层级**分三档，互不覆盖：
+  //   ① 凭据被拒 —— 服务端走规范认证拒绝路径（SOCKS5 `Authentication failed` / 纯 HTTP 407）
+  //   ② 服务端应答异常 —— 出现过非标准应答/对端关闭 ⇒ 代理实例故障，换密码没用
+  //   ③ 不可达 —— 其余（TCP 超时、目标不可达…）
+  const credentialsRejected = authRejected
+    || kinds.includes('socks_auth_rejected')
+    || (kinds.includes('http_auth_rejected') && !kinds.includes('protocol_anomaly'));
+  const anomaly = !credentialsRejected && (kinds.includes('protocol_anomaly') || sawProtocolAnomaly);
+  const conclusion = credentialsRejected ? 'credentials_rejected' : (anomaly ? 'protocol_anomaly' : 'unreachable');
   // 保留最后一条原始错误文案（如 'proxy connect timeout'），既有排障口径继续可检索。
-  const budgetErr = new Error(authRejected
-    ? '代理凭据被拒（' + detail + '）—— 账号/密码已过期或无效，请更新代理凭据后重试'
-    : '代理出口不可达（' + attempts.length + ' 次尝试 / ' + (spent / 1000).toFixed(1) + 's）：' + detail +
-      (lastErr && lastErr.message ? '；最后错误 ' + lastErr.message : ''));
+  let msg;
+  if (conclusion === 'credentials_rejected') {
+    msg = '代理凭据被拒（' + detail + '）—— 账号/密码已过期或无效，请更新代理凭据后重试';
+  } else if (conclusion === 'protocol_anomaly') {
+    // 这一档的价值就在于**明确告诉用户别去改密码、别去换 IP**：认证已通过，
+    // 坏的是该端口上代理实例的隧道能力。
+    // 文案要求：纯文本（提示条里会出现，不能写 markdown 星号）、**结尾不加句号**
+    // （上层会拼「。已阻止启动…」，两个句号会变成 `。。`）。
+    msg = '代理服务端应答异常（' + detail + '）—— 认证已通过、但代理无法建立隧道'
+      + '（应答不符合 SOCKS5 规范）。这是该代理端口实例的故障，不是账号密码问题，也不是 IP 被封：'
+      + '换 IP 或改密码都无效，请更换端口或新建会话，或联系代理服务商';
+  } else {
+    msg = '代理出口不可达（' + attempts.length + ' 次尝试 / ' + (spent / 1000).toFixed(1) + 's）：' + detail
+      + (lastErr && lastErr.message ? '；最后错误 ' + lastErr.message : '');
+  }
+  const budgetErr = new Error(msg);
   budgetErr.attempts = attempts;
   budgetErr.budgetMs = totalBudget;
-  budgetErr.authRejected = authRejected;
+  budgetErr.authRejected = credentialsRejected;
+  budgetErr.conclusion = conclusion;
   throw budgetErr;
 }
 
