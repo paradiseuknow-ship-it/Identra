@@ -51,6 +51,9 @@ function parseSocks5Hop() {
   return { host: '127.0.0.1', port: 10808 };
 }
 const GLOBAL_SOCKS5_HOP = parseSocks5Hop();
+// C266：hop 是用户显式配置（SOCKS5_HOP）还是未配置时的默认值。socksShim 据此决定路径顺序：
+//   显式配置 ⇒ hop 优先（原行为）；隐式默认 ⇒ 直连优先、失败回退 hop（直连建隧道快约 3s）。
+const GLOBAL_SOCKS5_HOP_EXPLICIT = !!(process.env.SOCKS5_HOP || process.env.socks5_hop);
 
 // ---------------- C230：启动方式（自建进程 + CDP 接管） ----------------
 // 实证背景（C229 对照，同一出口 IP、同一 socks5 上游、同一目标站 dashboard.sendowl.com）：
@@ -1666,7 +1669,10 @@ async function _launchProfile(profile, proxies, opts) {
       const [h, p] = raw.split(':');
       // 预先保存 rola 上游凭据（重赋值 proxy 为 shim 空凭据后不可再用）
       const rolaUser = proxy.username, rolaPass = proxy.password;
-      const shim = await startShim({ host: h, port: p, username: rolaUser, password: rolaPass }, { hopProxy: GLOBAL_SOCKS5_HOP });
+      const shim = await startShim(
+        { host: h, port: p, username: rolaUser, password: rolaPass },
+        { hopProxy: GLOBAL_SOCKS5_HOP, hopExplicit: GLOBAL_SOCKS5_HOP_EXPLICIT }
+      );
       shimServers.push(shim.server);
       proxy = { type: 'socks5', server: shim.endpoint, username: '', password: '' };
 
