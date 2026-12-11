@@ -35,7 +35,7 @@
  */
 
 const net = require('net');
-
+const { deriveCredentialExpiry, expiryState } = require('./proxyCredentialExpiry');
 // C260：原 30000。实测隧道建立 4.5–7.3s（p50 4.6s），12s ≈ p95 的 1.7 倍，够宽容又不堆积。
 const DEFAULT_HANDSHAKE_MS = 12 * 1000;
 
@@ -233,13 +233,21 @@ function startShim(upstream, options = {}) {
     authRejects: 0,
     authEverOk: false,             // 本次会话是否至少认证成功过一次
     consecutiveAuthRejects: 0,     // 自上次认证成功以来连续被拒的次数
+    credExpiresAt: (() => {       // C268：用户名自带的到期时刻（读不出为 null），只用于日志
+      const e = deriveCredentialExpiry(upstream && upstream.username);
+      return e ? e.expiresAt : null;
+    })(),
     note(why) {
       if (!/auth failed/i.test(String(why || ''))) return;
       ctx.authRejects++;
       ctx.consecutiveAuthRejects++;
       if (ctx.consecutiveAuthRejects === AUTH_REJECT_FAST_FAIL_N) {
+        // C268：凭据自带的到期时间已过 ⇒ 明说「重试无效、需重新生成」，不再让人以为稍等就会恢复。只影响这一行日志。
+        const exp = expiryState(ctx.credExpiresAt);
         console.warn(`[shim] 上游连续拒绝认证 ${ctx.consecutiveAuthRejects} 次 —— 已停止自动重试；`
-          + '这是代理商一侧中断了该代理，稍后重试或重新启动环境即可，不需要换 IP');
+          + (exp && exp.expired
+            ? `该凭据自带的到期时间 ${exp.clock} 已过，等待和重试都无效，需到代理商后台重新生成凭据（不需要换 IP）`
+            : '这是代理商一侧中断了该代理，稍后重试或重新启动环境即可，不需要换 IP'));
       }
       if ([1, 3, 10, 50, 200].includes(ctx.authRejects)) {
         console.warn(`[shim] 上游拒绝认证（用户名或密码被拒）累计 ${ctx.authRejects} 次，同期建成 ${stats.ok} 条 —— `

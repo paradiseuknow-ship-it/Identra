@@ -14,6 +14,7 @@
 
 const tls = require('tls');
 const { openSocks5Chain } = require('./socksShim');
+const { deriveCredentialExpiry, expiryState } = require('./proxyCredentialExpiry');
 
 // 命中即判为 hosting（机房/云/数据中心）的组织名或 ASN 关键词。
 // 这些是 Google 风控重点照顾的对象，住宅代理池混入它们时极易被拒。
@@ -121,8 +122,7 @@ async function testGoogle(upstream, hop) {
  *   2) 出口身份是否已知（IP / ASN 是否解析成功）。
  * 第二件未知不能推翻第一件已证实的事实。
  */
-function derivePrecheckVerdict(result) {
-  const r = result || {};
+function baseVerdict(r, exp) {
   const g = r.google || null;
   if (!g) {
     return {
@@ -160,6 +160,16 @@ function derivePrecheckVerdict(result) {
 
   const err = String((g && g.error) || '').toLowerCase();
   if (/auth|credential|password|username|407/.test(err)) {
+    // C268：凭据自带的到期时间已过 ⇒ 这不是临时中断，等待和重试都无效。只在「上游确实拒绝了凭据」
+    //   且「到期时间已过」两个事实同时成立时才这样定性；没有到期信息时沿用 C267 的说法。
+    if (exp && exp.expired) {
+      return {
+        level: 'fail', code: 'cred_expired', label: '代理凭据已到期',
+        advice: '这条代理的凭据已到期（用户名自带的到期时间是 ' + exp.clock + '，已过去约 ' + exp.minutes + ' 分钟），代理商因此拒绝它。'
+          + '这不是 IP 被封，也不是临时断开，等待和重试都无效：请到代理商后台重新生成代理凭据并填入，然后重新启动。',
+        changeIp: false,
+      };
+    }
     return {
       level: 'fail', code: 'auth_rejected', label: '代理认证被拒绝',
       advice: '上游当前拒绝了用户名或密码。这类代理不保证持续在线，可能只是临时中断：稍等后重试即可，不需要换 IP；若持续被拒，请更新代理凭据。',
@@ -174,10 +184,30 @@ function derivePrecheckVerdict(result) {
 }
 
 /**
+ * C268：在外层补上「凭据自带到期时间」这一条提示。
+ *   - 被拒且已到期 ⇒ 由 baseVerdict 给出 cred_expired；
+ *   - 链路可用但 30 分钟内到期 ⇒ 结论不变，只在建议末尾提醒一句；
+ *   - 没有可信的到期时间 ⇒ 与 C267 的结论逐字相同（verdict 上也不多出任何字段）。
+ * 到期时刻来自 result.credExpiresAt（由 precheckProxy 从用户名推出），不把用户名本身放进结果。
+ */
+function derivePrecheckVerdict(result, now) {
+  const r = result || {};
+  const exp = expiryState(r.credExpiresAt, now);
+  const v = baseVerdict(r, exp);
+  if (exp) {
+    v.credExpiresAt = exp.expiresAt;
+    if (!exp.expired && exp.expiringSoon && v.level !== 'fail') {
+      v.advice += ' 另：这条代理的凭据将于 ' + exp.clock + ' 到期（约 ' + exp.minutes + ' 分钟后），到期后需到代理商后台重新生成。';
+    }
+  }
+  return v;
+}
+
+/**
  * 预检一个 SOCKS5 上游出口。
  * @param {{host:string,port:number,username?:string,password?:string}} upstream rola 上游
  * @param {{host:string,port:number}|null} hop 本机 v2ray 跳（默认 127.0.0.1:10808）
- * @returns {Promise<{ok:boolean,verdict:object,ip:?string,country:?string,asn:?string,org:?string,type:string,google:?{reachable:boolean,status?:number,isHome?:boolean,blocked?:boolean,error?:string}}>}
+ * @returns {Promise<{ok:boolean,verdict:object,credExpiresAt?:number,ip:?string,country:?string,asn:?string,org:?string,type:string,google:?{reachable:boolean,status?:number,isHome?:boolean,blocked?:boolean,error?:string}}>}
  */
 async function precheckProxy(upstream, hop) {
   const result = { ok: false, ip: null, country: null, asn: null, org: null, type: 'unknown', google: null };
@@ -197,6 +227,9 @@ async function precheckProxy(upstream, hop) {
     result.type = classifyType(info.org, info.asn);
   }
   result.google = await testGoogle(upstream, hop);
+  // C268：用户名自带的到期时刻（读不出则不留字段）。
+  const credExp = deriveCredentialExpiry(upstream && upstream.username);
+  if (credExp) result.credExpiresAt = credExp.expiresAt;
   result.ok = !!result.ip
     && result.type !== 'hosting'
     && result.google

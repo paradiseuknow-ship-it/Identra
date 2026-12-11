@@ -6,6 +6,7 @@ const tls = require('tls');
 const { lookupIp } = require('./geoip');
 const { startShim } = require('./socksShim');
 const { SocksClient } = require('socks');
+const { deriveCredentialExpiry } = require('./proxyCredentialExpiry');
 
 // C186：socks 库 v2.x 的 ProxyInfo 认证字段名是 userId，不是 username。
 // 传错字段的后果是**静默**的：库读到 userId 缺失 ⇒ 用户名恒为空 ⇒ 只发密码 ⇒
@@ -577,9 +578,20 @@ async function getEgressIp(proxy, opts) {
     || (kinds.includes('http_auth_rejected') && !kinds.includes('protocol_anomaly'));
   const anomaly = !credentialsRejected && (kinds.includes('protocol_anomaly') || sawProtocolAnomaly);
   const conclusion = credentialsRejected ? 'credentials_rejected' : (anomaly ? 'protocol_anomaly' : 'unreachable');
+  // C268：这条代理的用户名是否自带到期时间、且已过期（见 proxyCredentialExpiry.js）。
+  //   只在「凭据确实被拒」时才看它 —— 时间戳本身不能证明任何事。
+  const parts = proxyToParts(proxy);
+  const credExp = conclusion === 'credentials_rejected'
+    ? deriveCredentialExpiry(parts && parts.username) : null;
+  const credExpired = !!(credExp && credExp.expired);
   // 保留最后一条原始错误文案（如 'proxy connect timeout'），既有排障口径继续可检索。
   let msg;
-  if (conclusion === 'credentials_rejected') {
+  if (credExpired) {
+    // 界面「检测」只保留前 200 个字符，所以「已到期」和到期时刻必须放在最前面。
+    msg = '代理凭据已到期（到期时间 ' + credExp.clock + '，已过去约 ' + credExp.minutes + ' 分钟）—— '
+      + '这条代理的用户名自带到期时间，时间已过，代理商因此拒绝它（' + detail + '）。'
+      + '这不是 IP 被封，也不是临时断开，等待和重试都无效：请到代理商后台重新生成代理凭据并填入后重试';
+  } else if (conclusion === 'credentials_rejected') {
     // C261：把「哪一层的凭据被拒」说清 —— SOCKS5 与 HTTP 是两套不同的配置面，
     // 说错层会让用户去排查一份根本不存在的配置（真机：SOCKS5 凭据被拒，界面却报 http 407）。
     // C267：用户说明这类代理不保证持续在线、会临时断开；实测同一凭据空闲时也是时断时续。
@@ -610,6 +622,7 @@ async function getEgressIp(proxy, opts) {
   budgetErr.budgetMs = totalBudget;
   budgetErr.authRejected = credentialsRejected;
   budgetErr.conclusion = conclusion;
+  budgetErr.credExpired = credExpired;
   throw budgetErr;
 }
 

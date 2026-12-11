@@ -49,8 +49,14 @@ function cacheKeyFor(proxy, modes) {
   return p + '#' + [modes.timezone ? 1 : 0, modes.language ? 1 : 0, modes.geolocation ? 1 : 0].join('');
 }
 
-function strictError(kind, msg) {
+function strictError(kind, msg, failure) {
   if (kind === 'proxy-fail') {
+    // C268：凭据自带的到期时间已过 ⇒ 「稍等后重试」是错的建议，换成重新生成凭据。
+    if (failure && failure.credExpired === true) {
+      return '代理出口 IP 解析失败：' + msg +
+        '。已阻止启动，避免指纹回退成本机直连导致泄露。这条代理的凭据已到期，等待和重试都无效：' +
+        '请到代理商后台重新生成代理凭据并填入后重新启动。';
+    }
     return '代理出口 IP 解析失败：' + msg +
       '。已阻止启动，避免指纹回退成本机直连导致泄露。这类代理不保证持续在线，可能只是临时断开：稍等后重试即可，不需要换 IP。' +
       '若持续失败，请检查代理可用性，或改用「自定义」时区/语言/地理位置后重试。';
@@ -99,7 +105,7 @@ async function resolveForOverride(override, proxy, opts) {
       if (!ip) failure = { kind: 'proxy-no-ip', msg: '' };
       else if (!geo) failure = { kind: 'proxy-no-geo', msg: '' };
     } catch (e) {
-      failure = { kind: 'proxy-fail', msg: String((e && e.message) || e) };
+      failure = { kind: 'proxy-fail', msg: String((e && e.message) || e), credExpired: !!(e && e.credExpired === true) };
     }
   } else {
     // 无代理时**同样必须解析**：直连出口就是这个环境的真实 IP，「基于 IP」理应对齐它。
@@ -115,11 +121,11 @@ async function resolveForOverride(override, proxy, opts) {
   }
 
   if (failure) {
-    if (o.strict) throw new Error(strictError(failure.kind, failure.msg));
+    if (o.strict) throw new Error(strictError(failure.kind, failure.msg, failure));
     return {
       geo: null,
       status: 'unresolved',
-      error: strictError(failure.kind, failure.msg),
+      error: strictError(failure.kind, failure.msg, failure),
       reason: failure.kind,
       ip: ip || null,
     };
