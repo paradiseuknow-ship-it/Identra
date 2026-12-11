@@ -116,6 +116,50 @@ function pickFreePort() {
   });
 }
 
+// C262：外部指定的 CDP 端口（预热挑的、或脚本要接管的）必须**真的能绑**。
+// 为什么不能只看「范围内、未被占用」：Windows 有**保留端口段**（WinNAT/Hyper-V 动态
+// 划定，实测本机含 9333–9432 等），落在里面的端口 bind 恒回 `EACCES`，而 connect
+// 探活对它回 ECONNREFUSED —— 与「空闲」无法区分 ⇒ 会被当成好端口选中，Chrome 随后
+// bind 失败、开不了 debug 端口。这里用 bind 探测提前发现，避免白等 20s 超时。
+function canBindPort(port) {
+  return new Promise((resolve) => {
+    const srv = require('net').createServer();
+    let done = false;
+    const finish = (ok, code) => {
+      if (done) return;
+      done = true;
+      try { srv.close(); } catch (e) {}
+      resolve({ ok, code: code || null });
+    };
+    srv.once('error', (e) => finish(false, (e && e.code) || 'ERROR'));
+    srv.listen(port, '127.0.0.1', () => finish(true, null));
+  });
+}
+
+// C262：等子进程**真正退出**。kill() 返回不等于进程已消失 —— Chrome 优雅关窗要 1–3s。
+// 为什么必须等：Windows 上同一个 user-data-dir 只允许一个 Chrome 持有 ProcessSingleton
+// （命名 mutex，**不是**磁盘上的 SingletonLock 文件，所以删文件没用）。旧实例还活着时
+// 新实例会把命令行转发给它然后**自身立即退出**，Playwright 看到进程结束就报
+// `launchPersistentContext: Failed to launch the browser process` —— 这正是用户看到的、
+// 且与代理质量完全无关的那条错误（同一条代理换别的指纹浏览器很稳，因为它不搞 CDP 接管）。
+function waitChildExit(child, timeoutMs) {
+  return new Promise((resolve) => {
+    if (!child || child.exitCode !== null || child.signalCode !== null) return resolve(true);
+    let settled = false;
+    let t = null;
+    const done = (v) => {
+      if (settled) return;
+      settled = true;
+      if (t) clearTimeout(t);
+      resolve(v);
+    };
+    t = setTimeout(() => done(false), Math.max(500, Number(timeoutMs) || 5000));
+    if (t.unref) t.unref();
+    child.once('exit', () => done(true));
+    child.once('error', () => done(true));
+  });
+}
+
 // 等 CDP HTTP 端点就绪（/json/version 200）。失败一律抛错交上层回退旧路径，
 // 绝不「假装启动成功」——那样用户会看到一个空窗口却拿不到任何解释。
 async function waitCdpEndpoint(port, timeoutMs) {
@@ -142,7 +186,19 @@ async function launchAttachedChrome(userDataDir, launchOpts, options) {
     || (fs.existsSync(SYSTEM_CHROME) ? SYSTEM_CHROME : null);
   if (!exe || !fs.existsSync(exe)) throw new Error('找不到可用 Chrome 可执行文件');
   // C220：外部显式要求了 CDP 端口就沿用（外部脚本要接管同一个端口）；否则临时分配。
-  const port = normalizeCdpPort(o.port) || await pickFreePort();
+  // C262：沿用前必须先确认它**能绑**。落在 Windows 保留段或已被占用的端口会白等满
+  // 一个 waitCdpEndpoint 超时（实测 20s），且失败的实例还会占住 user-data-dir 阻止回退。
+  // 宁可换端口（外部脚本连不上原端口时由调用方日志说明）也不能让启动直接失败。
+  let port = normalizeCdpPort(o.port) || await pickFreePort();
+  if (o.port) {
+    const b = await canBindPort(port);
+    if (!b.ok) {
+      const alt = await pickFreePort();
+      console.warn('[launch] 指定 CDP 端口 ' + port + ' 无法绑定（' + b.code + '，多为 Windows'
+        + '保留段；外部脚本请改用新端口），改用 ' + alt);
+      port = alt;
+    }
+  }
   const args = buildAttachArgs(userDataDir, launchOpts, port);
   // C255：windowsHide 必须显式给。Chrome 是 GUI 程序本身不建控制台，但**选项缺失时
   // Node 走默认（CREATE_NEW_CONSOLE 语义由系统决定）**，在无控制台的父进程里就可能闪出黑框；
@@ -150,8 +206,18 @@ async function launchAttachedChrome(userDataDir, launchOpts, options) {
   const child = require('child_process').execFile(exe, args, { windowsHide: true }, () => {});
   const ready = await waitCdpEndpoint(port, Number(process.env.FPB_ATTACH_WAIT_MS) || 20000);
   if (!ready) {
+    // C262：kill() 只是发信号，**必须等它真的退出**再让上层回退（原因见 waitChildExit）。
+    // 旧实现 kill 完立刻 throw ⇒ 上层马上用同一 user-data-dir 起 Playwright 实例 ⇒
+    // 撞 ProcessSingleton ⇒ 用户看到 `Failed to launch the browser process`。
     try { child.kill(); } catch (e) {}
-    throw new Error('CDP 端点 ' + port + ' 在限定时间内未就绪');
+    let exited = await waitChildExit(child, 6000);
+    if (!exited && child && child.pid) {
+      // 优雅关闭没等到 ⇒ 递归杀进程树（渲染器/GPU 子进程同样持有该目录的句柄）。
+      try { killPid(child.pid, true); } catch (e) {}
+      exited = await waitChildExit(child, 4000);
+    }
+    throw new Error('CDP 端点 ' + port + ' 在限定时间内未就绪'
+      + (exited ? '（已确认实例退出，可安全回退）' : '（实例未在预期时间内退出，回退可能受 user-data-dir 占用影响）'));
   }
   const browser = await chromium.connectOverCDP('http://127.0.0.1:' + port);
   const context = browser.contexts()[0] || await browser.newContext();

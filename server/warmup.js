@@ -93,11 +93,23 @@ function setAuto(v) {
   return getAuto();
 }
 
-// CDP 端口从 9333 起顺延挑选空闲端口（只绑 127.0.0.1）。为什么需要它：
+// CDP 端口挑选的起点（只绑 127.0.0.1）。为什么需要它：
 // 预热脚本必须 connect_over_cdp 接管**产品启动的那个实例**，而端口是启动参数、
 // 无法热加 —— 所以端口必须在 launch 之前就定下来，再交给脚本。
-const CDP_PORT_BASE = 9333;
-const CDP_PORT_SPAN = 60;
+//
+// ★ C262 真实缺陷（2026-12-12，用户报「同样一条代理其他指纹浏览器很稳，我们这里
+//   报 launchPersistentContext: Failed to launch the browser process」）：
+//   起点**曾是 9333**，而 9333 正落在 Windows 的**保留端口段 9333–9432** 里
+//   （本机实测 `netsh int ipv4 show excludedportrange protocol=tcp`：
+//     1059-1258 / 9079-9278 / **9333-9432** / 9453-9552 / 9553-9652 / 9653-9752 / 50000-50059；
+//     Hyper-V / WinNAT 动态保留，**会随系统重启或网络配置漂移**）。
+//   绑定保留段端口恒回 `EACCES: permission denied` ⇒ Chrome 开不了 debug 端口 ⇒
+//   「CDP 端点 9333 在限定时间内未就绪」⇒ 回退 Playwright 时又与尚未退出的实例抢
+//   同一 user-data-dir ⇒ 用户看到的那条 launch 失败。
+//   起点挪到 12000（**远离**上述各段）只是降低撞段概率；真正的判据是 canBind()，
+//   所以宿主再漂移也不需要改代码。
+const CDP_PORT_BASE = 12000;
+const CDP_PORT_SPAN = 120;
 
 // 单次预热的最长容忍时间。3 站实测 3~5 分钟；给到 25 分钟是为了容纳站点慢 +
 // 跨 frame CMP 重试 + 代理抖动，超过视为卡死并杀掉（不让它无限挂着占端口）。
@@ -125,9 +137,17 @@ function num(v) {
 // ---------------------------------------------------------------------------
 // 端口挑选
 // ---------------------------------------------------------------------------
-// 用 connect 探活而不是 listen 探活：本进程不该为了探测去占用端口（既会与
-// 「禁 listen(0)」的守护冲突，也会让人误以为服务开了新端口）。
-// ECONNREFUSED = 没人监听 = 空闲。
+// ★ C262：这里有两个**语义完全不同**的探测，不能混用（旧实现混用了，见下）。
+//
+// ① isPortBusy(port) —— connect 探活，只回答「**此刻有没有人在监听**」。
+//    ECONNREFUSED = 没人监听。它的正当用途只有一个：判断「浏览器是否已经在这个端口
+//    上监听」以便复用，见 ensureCdpPort。
+//
+// ② canBind(port) —— bind 探活，回答「**本机是否允许绑定**」。这是挑 CDP 端口的
+//    唯一可靠判据。实测（2026-12-12）：bind 9333 回 EACCES，而 connect 9333 回
+//    busy=false —— 即 connect **无法区分「空闲」与「系统禁止绑定」**，用它挑端口
+//    必然选中保留段，Chrome 随后 bind 失败。旧实现正是用 connect 挑端口，所以
+//    CDP_PORT_BASE=9333 时**每一次**预热都注定失败（SPAN=60 也全落在保留段内）。
 function isPortBusy(port) {
   return new Promise((resolve) => {
     let done = false;
@@ -146,23 +166,50 @@ function isPortBusy(port) {
     sock.setTimeout(700);
     sock.once('connect', () => finish(true));
     sock.once('timeout', () => finish(false));
-    // 除 ECONNREFUSED 之外的错误（EACCES 等）按「未占用」处理——探测能力受限
-    // 不应该让预热永久不可用；真撞端口了 Chrome 会启动失败并如实报错。
+    // 除 ECONNREFUSED 之外的错误按「未占用」处理 —— 对 ① 的语义（有没有监听者）成立。
     sock.once('error', () => finish(false));
   });
 }
 
+// 能否**绑定**该端口：{ ok, code }。ok=true 表示本进程此刻能 bind（探测后立即 close，
+// 不常驻占用 —— listen socket 关闭不产生 TIME_WAIT，所以紧接着 Chrome 再绑不受影响）。
+// EACCES = 系统保留段（WinNAT/Hyper-V），EADDRINUSE = 被别人占了 —— 两者都必须跳过。
+function canBind(port) {
+  return new Promise((resolve) => {
+    const srv = net.createServer();
+    let done = false;
+    const finish = (ok, code) => {
+      if (done) return;
+      done = true;
+      try { srv.close(); } catch (e) {}
+      resolve({ ok, code: code || null });
+    };
+    srv.once('error', (e) => finish(false, (e && e.code) || 'ERROR'));
+    srv.listen(port, '127.0.0.1', () => finish(true, null));
+  });
+}
+
 async function pickFreePort() {
+  const skipped = [];
   for (let i = 0; i < CDP_PORT_SPAN; i++) {
     const port = CDP_PORT_BASE + i;
     if (pendingPorts.has(port)) continue;
-    if (await isPortBusy(port)) continue;
+    const b = await canBind(port);
+    if (!b.ok) {
+      skipped.push(port + ':' + b.code);
+      continue;
+    }
     pendingPorts.add(port);
     // 启动窗口过后放开预约标记：此后端口是否可用由「真的有人在监听吗」决定。
     const t = setTimeout(() => pendingPorts.delete(port), 20000);
     if (t.unref) t.unref();
     return port;
   }
+  // 整段都绑不上极不正常（保留段漂移/端口规划冲突）⇒ 必须留痕，不能静默返回 null
+  // 让上层以为是「拿不到端口」而非「这段端口全被系统禁了」。
+  console.warn('[warmup] 挑不到可绑定的 CDP 端口（起始 ' + CDP_PORT_BASE + '，跨度 '
+    + CDP_PORT_SPAN + '）: ' + skipped.slice(0, 8).join(', ')
+    + (skipped.length > 8 ? ' … 共 ' + skipped.length + ' 个' : ''));
   return null;
 }
 
