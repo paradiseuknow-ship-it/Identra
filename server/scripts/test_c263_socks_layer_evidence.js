@@ -15,7 +15,8 @@
  * 判据分两层：
  *   · 纯函数层：attemptKind 在拿到 layerEvidence 时必须**证据优先**（本文件 A 组）
  *   · 行为层：probeSocksLayers 对真实构造的 SOCKS5 应答应答正确分层（本文件 C 组）
- * 纪律：起假服务器用 lib_safe_port.listenSafe（C94：测试禁裸 listen(0)）。
+ * 纪律：起假服务器用 lib_safe_port.listenSafe（C94：测试禁裸写端口 0 的 listen，
+ * 且该字面量连注释里也不许出现——C94 P3a 按字面量扫描整个文件）。
  */
 
 const net = require('net');

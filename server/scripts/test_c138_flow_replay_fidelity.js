@@ -213,9 +213,20 @@ function seedFlow(site, goal, plan) {
 
 // ── E 隔离 ──────────────────────────────────────────────────────────────────
 {
+  // 判据建在「是否真的在 os.tmpdir() 之内」这个事实上（C264：字面量 /tmp/ 匹配会对
+  // `<ws>\_c258_tmp` 这类合法临时目录假红）。
+  const inTmp = (p) => {
+    const d = String(p || '');
+    if (!d) return false;
+    const rel = path.relative(os.tmpdir(), d);
+    return !rel.startsWith('..') && !path.isAbsolute(rel);
+  };
   check('E1 本守护数据根已隔离到 tmp',
-    /[\\/](Temp|tmp|t)[\\/]/i.test(String(process.env.FPB_DATA_DIR || '')),
+    inTmp(process.env.FPB_DATA_DIR),
     String(process.env.FPB_DATA_DIR || '').slice(-46));
+  check('E1b 反向：仓库内数据根必须被判为未隔离（证明 E1 有分辨力）',
+    !inTmp(path.join(__dirname, '..', 'data', 'profiles')),
+    path.join(__dirname, '..', 'data', 'profiles'));
   const src = fs.readFileSync(__filename, 'utf8').split('\n');
   const iso = src.findIndex((l) => /process\.env\.FPB_DATA_DIR\s*=/.test(l));
   const req = src.findIndex((l) => /^\s*(?:(?:const|let|var)\s+[^=]*=\s*)?require\(/.test(l));

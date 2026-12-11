@@ -229,9 +229,20 @@ check('F4 ★ 反向：把事实源替换成历史 glob 后，差集必须非空
 // ════════════════════════════════════════════════════════════════════════════
 // G 隔离自证
 // ════════════════════════════════════════════════════════════════════════════
+// 隔离判据建在「是否真的在 os.tmpdir() 之内」这个事实上，而不是路径里有没有 tmp 字样：
+// 把 TMP 指到 `<ws>\_c258_tmp` 这类**合法临时目录**时，字面量判据会假红（C264）。
+const inTmp = (p) => {
+  const d = String(p || '');
+  if (!d) return false;
+  const rel = path.relative(os.tmpdir(), d);
+  return !rel.startsWith('..') && !path.isAbsolute(rel);
+};
 check('G1 FPB_DATA_DIR 已隔离到 tmp（本套件不写真实数据根）',
-  /[\\/](Temp|tmp)[\\/]/i.test(String(process.env.FPB_DATA_DIR || '')),
+  inTmp(process.env.FPB_DATA_DIR),
   String(process.env.FPB_DATA_DIR || '').slice(-40));
+check('G1b 反向：仓库内数据根必须被判为未隔离（证明 G1 有分辨力）',
+  !inTmp(path.join(__dirname, '..', 'data', 'profiles')),
+  path.join(__dirname, '..', 'data', 'profiles'));
 check('G2 本套件不 require 业务执行链（只依赖事实源与两个纯常量模块）',
   !/require\(['"][^'"]*(browser|tools|runtime|schedulerLoop|execution)[^'"]*['"]\)/.test(fs.readFileSync(__filename, 'utf8')));
 
