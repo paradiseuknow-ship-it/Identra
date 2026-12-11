@@ -1,13 +1,14 @@
 'use strict';
 
 // Phase 1.4 验收：Session / Chat / Plan Preview / Approval / Snapshot / LLM Stats。
-// 依赖：后端已启动（PORT=7788）+ test-site（9555，自动拉起）。
+// 依赖：后端已启动（PORT=7788）+ test-site（TEST_SITE_PORT，默认 18080，自动拉起）。
 // 用法：node server/scripts/testAgentPhase4.js
 
 const { spawn } = require('child_process');
 const net = require('net');
 const path = require('path');
 const sessionManager = require('../agent/sessionManager');
+const { PORT } = require('../test-site/port'); // C258 端口单一事实源
 
 const BASE = 'http://localhost:7788/api/ai';
 let pass = 0, fail = 0;
@@ -35,9 +36,9 @@ async function api(pathname, method = 'GET', body) {
 
 let testSiteProc = null;
 async function ensureTestSite() {
-  if (await portOpen(9555)) return;
+  if (await portOpen(PORT)) return;
   testSiteProc = spawn(process.execPath, [path.join(__dirname, '..', 'test-site', 'server.js')], { stdio: 'ignore' });
-  for (let i = 0; i < 20; i++) { if (await portOpen(9555)) return; await sleep(300); }
+  for (let i = 0; i < 20; i++) { if (await portOpen(PORT)) return; await sleep(300); }
 }
 
 async function waitStatus(taskId, targets, timeoutMs) {
@@ -80,7 +81,7 @@ async function main() {
 
   // ---- 2) Chat → Plan Preview（不自动执行）----
   console.log('[chat]');
-  const chatMsg = `注册 http://localhost:9555/form 使用 ${refId}`;
+  const chatMsg = `注册 http://localhost:${PORT}/form 使用 ${refId}`;
   const c = await api('/chat', 'POST', { message: chatMsg, profileId: pid, executionMode: 'AUTONOMOUS' });
   ok(!!c.taskId && c.taskId.startsWith('task_'), 'Chat 创建 Task', c.taskId || '');
   ok(!!c.plan && c.plan.steps.length >= 6, 'Chat 返回 Plan Preview', c.plan && String(c.plan.steps.length));
@@ -108,7 +109,7 @@ async function main() {
   // ---- 5) Approval 流程（ASSIST + floor MEDIUM → submit HIGH → PAUSED → approve → SUCCESS）----
   console.log('[approval]');
   const t2 = await api('/tasks', 'POST', {
-    name: 'p4 approval', objective: '审批测试', targetUrl: 'http://localhost:9555/form',
+    name: 'p4 approval', objective: '审批测试', targetUrl: 'http://localhost:' + PORT + '/form',
     profileId: pid, executionMode: 'ASSIST', policy: { riskFloor: 'MEDIUM' }, secretRefs: [refId],
   });
   await api('/tasks/' + t2.id + '/start', 'POST');

@@ -19,6 +19,7 @@ const browserManager = require('../browserManager');
 const store = require('../agent/store');
 require('../agent/runtime'); // 注册 executor + recovery 集成
 const testSite = require('./_testSite'); // 带版本探针的 test-site 助手
+const { PORT } = require('../test-site/port'); // C258 端口单一事实源
 
 const errorClassifier = require('../agent/recovery/errorClassifier');
 const recoveryManager = require('../agent/recovery/recoveryManager');
@@ -129,11 +130,11 @@ async function main() {
 
   // ---- 4) plan 版本化 ----
   console.log('[plan-version]');
-  const t0 = taskManager.createTask({ name: 'pv', objective: 'x', targetUrl: 'http://localhost:9555/form', profileId: PROFILE, executionMode: 'AUTONOMOUS', policy: { riskFloor: 'HIGH' } });
-  taskManager.attachPlan(t0.id, { goal: 'v1', steps: [{ id: 'a', type: 'NAVIGATE', description: 'a', expectedOutcome: 'o', risk: 'LOW', action: NAV_ACT('http://localhost:9555/form') }] });
+  const t0 = taskManager.createTask({ name: 'pv', objective: 'x', targetUrl: 'http://localhost:' + PORT + '/form', profileId: PROFILE, executionMode: 'AUTONOMOUS', policy: { riskFloor: 'HIGH' } });
+  taskManager.attachPlan(t0.id, { goal: 'v1', steps: [{ id: 'a', type: 'NAVIGATE', description: 'a', expectedOutcome: 'o', risk: 'LOW', action: NAV_ACT('http://localhost:' + PORT + '/form') }] });
   const v1 = taskManager.getTask(t0.id);
   ok(v1.planVersion === 'plan_v1', '首次挂载 = plan_v1', v1.planVersion);
-  taskManager.attachPlan(t0.id, { goal: 'v2', steps: [{ id: 'b', type: 'NAVIGATE', description: 'b', expectedOutcome: 'o', risk: 'LOW', action: NAV_ACT('http://localhost:9555/form') }] });
+  taskManager.attachPlan(t0.id, { goal: 'v2', steps: [{ id: 'b', type: 'NAVIGATE', description: 'b', expectedOutcome: 'o', risk: 'LOW', action: NAV_ACT('http://localhost:' + PORT + '/form') }] });
   const v2 = taskManager.getTask(t0.id);
   ok(v2.planVersion === 'plan_v2' && v2.planHistory.length === 1, '修订后 = plan_v2 + 旧计划入 history', v2.planVersion + ' hist=' + v2.planHistory.length);
 
@@ -144,10 +145,10 @@ async function main() {
   console.log('[recovery-element] /renamed-nav: 语义 Proceed 不存在 → 恢复探测 Continue → page_change 成立 → SUCCESS');
   await ensureTestSite();
   const ref = await makeProfile(false);
-  const t1 = taskManager.createTask({ name: 'p5 element', objective: 'x', targetUrl: 'http://localhost:9555/renamed-nav', profileId: PROFILE, executionMode: 'AUTONOMOUS', policy: { riskFloor: 'HIGH' } });
+  const t1 = taskManager.createTask({ name: 'p5 element', objective: 'x', targetUrl: 'http://localhost:' + PORT + '/renamed-nav', profileId: PROFILE, executionMode: 'AUTONOMOUS', policy: { riskFloor: 'HIGH' } });
   taskManager.attachPlan(t1.id, {
     goal: 'element', steps: [
-      { id: 'nav', type: 'NAVIGATE', description: '打开', expectedOutcome: 'o', risk: 'LOW', action: NAV_ACT('http://localhost:9555/renamed-nav') },
+      { id: 'nav', type: 'NAVIGATE', description: '打开', expectedOutcome: 'o', risk: 'LOW', action: NAV_ACT('http://localhost:' + PORT + '/renamed-nav') },
       { id: 'click', type: 'ACT', description: '点击继续', expectedOutcome: 'o', risk: 'MEDIUM', action: CLICK_ACT('Proceed') },
     ],
   });
@@ -159,10 +160,10 @@ async function main() {
 
   // ---- 6) 确定性恢复：慢页面 timeout ----
   console.log('[recovery-timeout] /flaky 首访超时 → wait 后重试 → SUCCESS');
-  const t2 = taskManager.createTask({ name: 'p5 timeout', objective: 'x', targetUrl: 'http://localhost:9555/flaky', profileId: PROFILE, executionMode: 'AUTONOMOUS', policy: { riskFloor: 'HIGH' } });
+  const t2 = taskManager.createTask({ name: 'p5 timeout', objective: 'x', targetUrl: 'http://localhost:' + PORT + '/flaky', profileId: PROFILE, executionMode: 'AUTONOMOUS', policy: { riskFloor: 'HIGH' } });
   taskManager.attachPlan(t2.id, {
     goal: 'timeout', steps: [
-      { id: 'nav', type: 'NAVIGATE', description: '打开', expectedOutcome: 'o', risk: 'LOW', action: NAV_ACT('http://localhost:9555/flaky', 1500) },
+      { id: 'nav', type: 'NAVIGATE', description: '打开', expectedOutcome: 'o', risk: 'LOW', action: NAV_ACT('http://localhost:' + PORT + '/flaky', 1500) },
     ],
   });
   taskManager.start(t2.id);
@@ -177,16 +178,16 @@ async function main() {
   // 改为占位 objective，使输入数据与用例意图一致；**断言一字未改**。
   console.log('[task-recovery] 模拟重启恢复');
   const ref2 = await makeProfile(true);
-  const t3 = taskManager.createTask({ name: 'p5 recovery', objective: 'x', targetUrl: 'http://localhost:9555/form', profileId: PROFILE, executionMode: 'AUTONOMOUS', policy: { riskFloor: 'HIGH' }, secretRefs: [ref2] });
+  const t3 = taskManager.createTask({ name: 'p5 recovery', objective: 'x', targetUrl: 'http://localhost:' + PORT + '/form', profileId: PROFILE, executionMode: 'AUTONOMOUS', policy: { riskFloor: 'HIGH' }, secretRefs: [ref2] });
   taskManager.attachPlan(t3.id, { goal: 'recovery', steps: [
-    { id: 'nav', type: 'NAVIGATE', description: '打开', expectedOutcome: 'o', risk: 'LOW', action: NAV_ACT('http://localhost:9555/form') },
+    { id: 'nav', type: 'NAVIGATE', description: '打开', expectedOutcome: 'o', risk: 'LOW', action: NAV_ACT('http://localhost:' + PORT + '/form') },
     { id: 'obs', type: 'OBSERVE', description: '观察', expectedOutcome: 'o', risk: 'LOW', action: { type: 'inspect', target: { role: 'page' }, risk: 'LOW', verification: { type: 'none' } } },
   ] });
   // 模拟崩溃：任务处于 RUNNING、无执行（相当于进程重启前的内存态丢失）
   const raw = taskManager.getTask(t3.id);
   raw.status = 'RUNNING';
   store.upsert('aiTasks', raw);
-  checkpoint.save(t3.id, { profileId: PROFILE, url: 'http://localhost:9555/form', lastVerifiedState: { stepId: 'nav' } });
+  checkpoint.save(t3.id, { profileId: PROFILE, url: 'http://localhost:' + PORT + '/form', lastVerifiedState: { stepId: 'nav' } });
   const recovered = recoveryManager.recoverInterruptedTasks();
   ok(recovered.includes(t3.id), '启动扫描识别并恢复 RUNNING 任务', recovered.join(','));
   const r3 = await waitStatus(t3.id, TASK_TERMINAL, 90000);

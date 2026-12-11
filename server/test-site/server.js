@@ -2,7 +2,7 @@
 
 // 本地测试站点（Phase 1.2 专用，仅本机）。
 // 故意制造可预测的场景，供 Agent 验证：表单提交、慢页面、语义定位、Modal 遮挡。
-// 端口 9555（8446~9061 是 Windows 保留段，避开）。启动：node server/test-site/server.js
+// 端口见 server/test-site/port.js（默认 18080，TEST_SITE_PORT 可覆盖）。启动：node server/test-site/server.js
 
 const express = require('express');
 
@@ -139,26 +139,25 @@ app.get('/modal', (req, res) => {
 // 健康检查
 app.get('/', (req, res) => res.send(PAGE('Test Site Home', '<h1>Test Site</h1><ul><li><a href="/form">/form</a></li><li><a href="/slow">/slow</a></li><li><a href="/renamed">/renamed</a></li><li><a href="/modal">/modal</a></li></ul>')));
 
-const PORT = 9555;
+// C258：端口改为从 server/test-site/port.js 取（默认 18080，可用 TEST_SITE_PORT 覆盖）。
+//   历史归因：本夹具站曾长期绑不上，真因是**端口落在 Windows 保留区间**（Hyper-V/WinNAT
+//   动态保留，`netsh int ipv4 show excludedportrange protocol=tcp` 可查），与「绑 0.0.0.0」
+//   无关：实测绑 127.0.0.1 同样 `listen EACCES`。该保留段会随系统重启/网络配置漂移
+//   （2026-09 是 8446~9061，2026-12-11 已变成 9079~9278 / 9333~9432 / 9453~9552 /
+//   9553~9652 / 9653~9752 …），所以任何写死端口都只是「暂时没被保留」。
+//   ⇒ 现在写死端口的地方清零，宿主再漂移时改环境变量即可。
+// 另两项零风险改进保留：① 绑 loopback 而非 0.0.0.0（测试夹具没有理由监听全网卡）；
+//   ② 监听失败显式报出（error 必须挂在 `listen()` 返回的 http.Server 上，**不能**挂在
+//   express app 上 —— app 与 server 是两个对象，挂 app 完全收不到 listen 失败）。
+const { PORT } = require('./port');
 const VERSION = 10; // 递增版本号：测试脚本据此检测"残留旧进程"（C140：新增 /renamed-nav·/renamed-done·/flaky4-reset）
 app.get('/ping', (req, res) => res.json({ ok: true, version: VERSION }));
-// C257：**归因更正** —— 本夹具站起不来，真因是**端口 9555 落在 Windows 保留区间**，
-//   与「绑定 0.0.0.0」无关：实测（2026-12-11）`netsh int ipv4 show excludedportrange
-//   protocol=tcp` 给出 Hyper-V/WinNAT 动态保留段 `9553–9652`，9555 正在其中 ⇒ 任何进程
-//   绑定都回 `listen EACCES: permission denied`（绑 127.0.0.1 同样 EACCES，已实测）。
-//   对照：8899 / 8788 可绑，18080 是 EADDRINUSE（端口可用、只是被占）⇒ 不是全局禁绑。
-//   该保留段会随系统重启/网络配置**漂移**（文件头注释当年避开的 8446~9061 已不再是它），
-//   所以历史上（C254/C255）依赖它的 4 个 agent 套件是绿的、本轮整批
-//   「无统计行」9.8s 假红 —— 是宿主漂移，不是代码回归。
-//   ⇒ 根治（改端口为可配置）需同步 provider.mock.js 与 6 个测试里的十来处
-//   `localhost:9555` 字面量，属独立立项，不在本批次内做。
-// 同时保留两项零风险改进：
-//   ① 绑 loopback 而非 0.0.0.0 —— 这是测试夹具，没有理由监听全网卡（最小暴露）；
-//   ② 监听失败显式报出 —— 否则只表现为「端口不可用」，排障要绕远路（本次实测踩到）。
-// 注意：error 必须挂在 `listen()` 返回的 http.Server 上，**不能**挂在 express app 上
-// （app 与 server 是两个对象，挂 app 完全收不到 listen 失败 ⇒ 仍是 unhandled error）。
 const srv = app.listen(PORT, '127.0.0.1', () => console.log(`[test-site] v${VERSION} http://localhost:${PORT}`));
 srv.on('error', (e) => {
-  console.error('[test-site] 监听失败 ' + PORT + ': ' + (e && e.code) + ' ' + ((e && e.message) || ''));
+  const code = (e && e.code) || '';
+  const hint = code === 'EACCES'
+    ? '（EACCES = 端口被 Windows 保留段占用，用 TEST_SITE_PORT 换个端口重试）'
+    : code === 'EADDRINUSE' ? '（EADDRINUSE = 端口已被别的进程占用）' : '';
+  console.error('[test-site] 监听失败 ' + PORT + ': ' + code + ' ' + ((e && e.message) || '') + hint);
   process.exit(1);
 });

@@ -24,7 +24,7 @@
   "suites": [
     {
       "file": "testAgentPhase2.js",
-      "原因": "需真实 LLM + 本机 Chrome + test-site(9555)。C135 实测唯一红因 = LLM HTTP 402 Insufficient Balance；用户声明充值后**已复跑复验，402 依旧**（.benchmark/c135_recheck/testAgentPhase2.out，PASS 2 / FAIL 6 全部由 402 引起）⇒ 账号仍不可用，非代码缺陷。且未做数据根隔离。",
+      "原因": "需真实 LLM + 本机 Chrome + test-site(TEST_SITE_PORT，默认 18080)。C135 实测唯一红因 = LLM HTTP 402 Insufficient Balance；用户声明充值后**已复跑复验，402 依旧**（.benchmark/c135_recheck/testAgentPhase2.out，PASS 2 / FAIL 6 全部由 402 引起）⇒ 账号仍不可用，非代码缺陷。且未做数据根隔离。",
       "归类": "账号依赖",
       "晋升条件": "① 顶部补 FPB_DATA_DIR 数据根隔离 ② LLM 账号可用 ③ 经执行器复跑通过",
       "追踪": "C135-EX-01"

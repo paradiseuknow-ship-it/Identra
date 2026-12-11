@@ -1,7 +1,7 @@
 'use strict';
 
 // 共享 test-site 启动助手（浏览器类测试专用）。
-// 关键：带版本探针（/ping）。若 9555 上跑的是残留旧进程（路由不全），
+// 关键：带版本探针（/ping）。若端口上跑的是残留旧进程（路由不全），
 // 自动杀掉旧进程并用当前代码重新拉起，避免"404 当成功/元素为空"的假阳性。
 
 const { spawn, exec } = require('child_process');
@@ -9,7 +9,8 @@ const net = require('net');
 const path = require('path');
 const http = require('http');
 
-const PORT = 9555;
+// C258：端口不再写死（见 server/test-site/port.js 的归因），与夹具站共用同一事实源。
+const { PORT } = require('../test-site/port');
 const VERSION = 10; // 必须与 server/test-site/server.js 的 VERSION 一致（C140：9→10，新增路由）
 let proc = null;
 

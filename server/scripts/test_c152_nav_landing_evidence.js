@@ -22,6 +22,7 @@
 //     `replace_all` 因缩进不同静默漏过一处），且除唯一入口外不得再有裸 verifyWithAlternatives。
 //   D 分辨力对照：用三个**错误实现**逐条证明本测试咬得住（否则是真空绿）。
 
+const { PORT } = require('../test-site/port'); // C258 端口单一事实源
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -42,9 +43,9 @@ const src = fs.readFileSync(path.join(ROOT, 'server/agent/repair/strategies/veri
 const stripComments = (s) => s.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:'"`])\/\/[^\n]*/g, '$1');
 const srcStripped = stripComments(src);
 
-const TARGET = 'http://localhost:9555/flaky';
+const TARGET = 'http://localhost:' + PORT + '/flaky';
 const obsLanded = { url: TARGET, visibleText: 'loading ok', title: 'flaky' };
-const obsOtherPage = { url: 'http://localhost:9555/other', visibleText: 'x', title: 'o' };
+const obsOtherPage = { url: 'http://localhost:' + PORT + '/other', visibleText: 'x', title: 'o' };
 const obsErrorPage = { url: TARGET, visibleText: 'Internal Server Error 500', title: 'e' };
 const obsNoUrl = { visibleText: 'x', title: 'n' };
 
@@ -77,7 +78,7 @@ chk('A10 URL 判据委托唯一实现（源码含 clause.evalUrlContains，且�
   && !/new URL\(/.test(srcStripped));
 
 console.log('\n=== B 入口面：reverify 唯一入口双向 ===');
-const b1 = vf.reverify({ type: 'url_contains', expect: 'localhost:9555' }, obsLanded, null, stepClick);
+const b1 = vf.reverify({ type: 'url_contains', expect: 'localhost:' + PORT + '' }, obsLanded, null, stepClick);
 chk('B1 契约本来就通过 → 用契约结果（不接管）', !!(b1 && b1.success === true && b1.used !== 'landing_target'), JSON.stringify(b1 && b1.used));
 const b2 = vf.reverify(FAILING_CONTRACT, obsLanded, obsLanded, stepNav);
 chk('B2 契约不通过 + 落点达成 → 通过且 used=landing_target', !!(b2 && b2.success === true && b2.used === 'landing_target'), JSON.stringify(b2));

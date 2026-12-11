@@ -17,6 +17,7 @@ const browserManager = require('../browserManager');
 const store = require('../agent/store');
 require('../agent/runtime'); // executor + repair 集成
 const testSite = require('./_testSite'); // 带版本探针的 test-site 助手
+const { PORT } = require('../test-site/port'); // C258 端口单一事实源
 
 const repairSchema = require('../agent/repair/repairSchema');
 const repairPolicy = require('../agent/repair/repairPolicy');
@@ -130,8 +131,8 @@ async function main() {
   console.log('[integration-cookie] /cookie 点击被遮挡 → OBSTRUCTION 修复 → 成功');
   await ensureTestSite();
   await makeProfile();
-  const c1 = await runPlan('p23 cookie', 'http://localhost:9555/cookie', [
-    { id: 'nav', type: 'NAVIGATE', description: '打开', expectedOutcome: 'o', risk: 'LOW', action: NAV('http://localhost:9555/cookie') },
+  const c1 = await runPlan('p23 cookie', 'http://localhost:' + PORT + '/cookie', [
+    { id: 'nav', type: 'NAVIGATE', description: '打开', expectedOutcome: 'o', risk: 'LOW', action: NAV('http://localhost:' + PORT + '/cookie') },
     { id: 'click', type: 'ACT', description: '点击 Continue 并验证跳转', expectedOutcome: 'o', risk: 'MEDIUM', action: { type: 'click', target: { semantic: 'Continue' }, risk: 'MEDIUM', verification: { type: 'page_change' }, timeoutMs: 2500 } },
   ]);
   ok(c1.r.status === 'SUCCESS', 'Cookie 弹窗修复成功', c1.r.error || '');
@@ -161,8 +162,8 @@ async function main() {
   // C140：复位夹具计数器（见 test-site /flaky4-reset 注释）—— 不复位会让本用例在第 2 次运行时
   // 夹具恒快、Repair 层不被触达，断言静默变红。
   await testSite.resetFlaky4();
-  const c2 = await runPlan('p23 timeout', 'http://localhost:9555/flaky4', [
-    { id: 'nav', type: 'NAVIGATE', description: '打开', expectedOutcome: 'o', risk: 'LOW', action: NAV('http://localhost:9555/flaky4', 1500) },
+  const c2 = await runPlan('p23 timeout', 'http://localhost:' + PORT + '/flaky4', [
+    { id: 'nav', type: 'NAVIGATE', description: '打开', expectedOutcome: 'o', risk: 'LOW', action: NAV('http://localhost:' + PORT + '/flaky4', 1500) },
   ]);
   ok(c2.r.status === 'SUCCESS', 'Timeout Repair 成功', c2.r.error || '');
   const repairs2 = repairAttempts.listForTask(c2.t.id);
@@ -180,8 +181,8 @@ async function main() {
   //   · maxReplans=0：RUNNING → **HUMAN_ESCALATION**(69.5s)，不经过可观测的 PAUSED_FOR_HUMAN
   //     （task.paused 事件与 task.escalated 相隔 9ms），error 带根因。
   // ⇒ 「修复耗尽 → 显式交人终态」这条契约（Phase 5.8 / runtime.js:1205-1210）被**确定地**覆盖。
-  const c3 = await runPlan('p23 fail', 'http://localhost:9555/empty', [
-    { id: 'nav', type: 'NAVIGATE', description: '打开', expectedOutcome: 'o', risk: 'LOW', action: NAV('http://localhost:9555/empty') },
+  const c3 = await runPlan('p23 fail', 'http://localhost:' + PORT + '/empty', [
+    { id: 'nav', type: 'NAVIGATE', description: '打开', expectedOutcome: 'o', risk: 'LOW', action: NAV('http://localhost:' + PORT + '/empty') },
     { id: 'click', type: 'ACT', description: '点击 xyzzy', expectedOutcome: 'o', risk: 'MEDIUM', action: CLICK('xyzzy', 2500), maxRetries: 2 },
   ], { maxReplans: 0 });
   // C140：Phase 5.8 起「修复耗尽/需人工」是 HUMAN_ESCALATION **显式终态**（taskManager.escalate
@@ -198,8 +199,8 @@ async function main() {
   // C140：目标页由 /renamed 改为 /renamed-nav（同文案 Continue，但点击真实跳转）——
   // 旧页按钮无 onclick，在 click 强制 verification 契约下无法诚实验证。
   console.log('[integration-element] /renamed-nav Proceed→Continue 语义重定位成功');
-  const c4 = await runPlan('p23 element', 'http://localhost:9555/renamed-nav', [
-    { id: 'nav', type: 'NAVIGATE', description: '打开', expectedOutcome: 'o', risk: 'LOW', action: NAV('http://localhost:9555/renamed-nav') },
+  const c4 = await runPlan('p23 element', 'http://localhost:' + PORT + '/renamed-nav', [
+    { id: 'nav', type: 'NAVIGATE', description: '打开', expectedOutcome: 'o', risk: 'LOW', action: NAV('http://localhost:' + PORT + '/renamed-nav') },
     { id: 'click', type: 'ACT', description: '点击 Proceed', expectedOutcome: 'o', risk: 'MEDIUM', action: CLICK('Proceed', 2500) },
   ]);
   ok(c4.r.status === 'SUCCESS', '按钮文字变化自动恢复成功', c4.r.error || '');

@@ -23,6 +23,7 @@
 
 const { spawn } = require('child_process');
 const http = require('http');
+const { PORT } = require('../test-site/port'); // C258 端口单一事实源
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -46,7 +47,7 @@ const { validatePlanStrict } = require('../agent/schema/plan');
 const planner = require('../agent/planner');
 const { createProvider } = require('../agent/llm/provider');
 
-const TARGET = 'http://127.0.0.1:9555/form';
+const TARGET = 'http://127.0.0.1:' + PORT + '/form';
 
 // ---------------------------------------------------------------- P1–P6：in-process 契约链
 (async () => {

@@ -2,7 +2,7 @@
 
 // Phase 1.2 验收测试（Agent Runtime 最小闭环）。
 // 用法：node server/scripts/testAgentPhase2.js
-// 依赖：本机系统 Chrome；自动启动/复用 localhost:9555 test-site。
+// 依赖：本机系统 Chrome；自动启动/复用 localhost:' + PORT + ' test-site。
 // 覆盖：
 //   Case 1: 打开 /form → Task SUCCESS（验证链路全通）
 //   Case 2: /renamed（无表单）→ 元素不存在 → 重试后 Task FAILED（产生 Attempt）
@@ -21,6 +21,7 @@ const secretManager = require('../agent/secretManager');
 const checkpoint = require('../agent/checkpoint');
 const browserManager = require('../browserManager');
 const store = require('../agent/store');
+const { PORT } = require('../test-site/port'); // C258 端口单一事实源
 // 必须加载 runtime：注册 executor 钩子，否则 start() 的 kick 空转、任务永远停在 RUNNING
 require('../agent/runtime');
 
@@ -41,10 +42,10 @@ function portOpen(port, host = '127.0.0.1') {
 
 let testSiteProc = null;
 async function ensureTestSite() {
-  if (await portOpen(9555)) { console.log('  [test-site] 已在运行'); return; }
+  if (await portOpen(PORT)) { console.log('  [test-site] 已在运行'); return; }
   console.log('  [test-site] 启动 server/test-site/server.js ...');
   testSiteProc = spawn(process.execPath, [path.join(__dirname, '..', 'test-site', 'server.js')], { stdio: 'ignore' });
-  for (let i = 0; i < 20; i++) { if (await portOpen(9555)) return; await sleep(300); }
+  for (let i = 0; i < 20; i++) { if (await portOpen(PORT)) return; await sleep(300); }
   throw new Error('test-site 启动失败');
 }
 
@@ -116,7 +117,7 @@ async function main() {
   // ---- Case 1: 完整链路 SUCCESS ----
   console.log('[Case 1] AUTONOMOUS + riskFloor=HIGH → /form → SUCCESS');
   const t1 = taskManager.createTask({
-    name: 'Phase2 happy', objective: '注册并验证', targetUrl: 'http://localhost:9555/form',
+    name: 'Phase2 happy', objective: '注册并验证', targetUrl: 'http://localhost:' + PORT + '/form',
     profileId: TEST_PROFILE, executionMode: 'AUTONOMOUS',
     policy: { riskFloor: 'HIGH' }, secretRefs: [secretRef],
   });
@@ -132,7 +133,7 @@ async function main() {
   // ---- Case 2: 元素不存在 → 重试 → 修复耗尽 → FAILED/PAUSED（Phase 2.3 后修复耗尽转人工）----
   console.log('[Case 2] /renamed 无表单 → ELEMENT_NOT_FOUND → 不成功（FAILED 或转人工）');
   const t2 = taskManager.createTask({
-    name: 'Phase2 fail', objective: '无表单页面', targetUrl: 'http://localhost:9555/renamed',
+    name: 'Phase2 fail', objective: '无表单页面', targetUrl: 'http://localhost:' + PORT + '/renamed',
     profileId: TEST_PROFILE, executionMode: 'AUTONOMOUS',
     policy: { riskFloor: 'HIGH' }, secretRefs: [secretRef],
   });
@@ -148,7 +149,7 @@ async function main() {
   // ---- Case 5: SIMULATION ----
   console.log('[Case 5] SIMULATION → 只观察不执行 → SUCCESS');
   const t5 = taskManager.createTask({
-    name: 'Phase2 sim', objective: '模拟', targetUrl: 'http://localhost:9555/form',
+    name: 'Phase2 sim', objective: '模拟', targetUrl: 'http://localhost:' + PORT + '/form',
     profileId: TEST_PROFILE, executionMode: 'SIMULATION',
     policy: { riskFloor: 'HIGH' }, secretRefs: [secretRef],
   });
@@ -162,7 +163,7 @@ async function main() {
   // ---- Case 6: ASSIST + riskFloor=MEDIUM → HIGH 提交 → PAUSED ----
   console.log('[Case 6] ASSIST + riskFloor=MEDIUM → submit(HIGH) → PAUSED_FOR_HUMAN');
   const t6 = taskManager.createTask({
-    name: 'Phase2 assist', objective: '测试审批边界', targetUrl: 'http://localhost:9555/form',
+    name: 'Phase2 assist', objective: '测试审批边界', targetUrl: 'http://localhost:' + PORT + '/form',
     profileId: TEST_PROFILE, executionMode: 'ASSIST',
     policy: { riskFloor: 'MEDIUM' }, secretRefs: [secretRef],
   });

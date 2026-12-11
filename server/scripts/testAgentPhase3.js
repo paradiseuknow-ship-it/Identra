@@ -20,6 +20,7 @@ const taskManager = require('../agent/taskManager');
 const secretManager = require('../agent/secretManager');
 const browserManager = require('../browserManager');
 const store = require('../agent/store');
+const { PORT } = require('../test-site/port'); // C258 端口单一事实源
 require('../agent/runtime'); // 注册 executor + 加载 mock/openai/deepseek providers
 
 const llm = require('../agent/llm/provider');
@@ -46,9 +47,9 @@ function portOpen(port) {
 
 let testSiteProc = null;
 async function ensureTestSite() {
-  if (await portOpen(9555)) return;
+  if (await portOpen(PORT)) return;
   testSiteProc = spawn(process.execPath, [path.join(__dirname, '..', 'test-site', 'server.js')], { stdio: 'ignore' });
-  for (let i = 0; i < 20; i++) { if (await portOpen(9555)) return; await sleep(300); }
+  for (let i = 0; i < 20; i++) { if (await portOpen(PORT)) return; await sleep(300); }
   throw new Error('test-site 启动失败');
 }
 
@@ -79,7 +80,7 @@ async function main() {
   console.log('[planner]');
   const prov = llm.createProvider('mock');
   const pr = await planner.planObjective({
-    objective: '注册并验证', target: 'http://localhost:9555/form',
+    objective: '注册并验证', target: 'http://localhost:' + PORT + '/form',
     credentialRefs: ['cred_test'], executionMode: 'AUTONOMOUS', provider: prov, ctx: {},
   });
   ok(pr.ok === true, 'Planner 生成 Plan 成功', pr.error || '');
@@ -136,10 +137,10 @@ async function main() {
 
   // ---- 7) Memory 建议 ----
   console.log('[memory]');
-  memory.record({ site: 'http://localhost:9555', error: 'ELEMENT_NOT_FOUND', strategy: 'wait_then_resolve', success: true });
-  memory.record({ site: 'http://localhost:9555', error: 'ELEMENT_NOT_FOUND', strategy: 'wait_then_resolve', success: true });
-  memory.record({ site: 'http://localhost:9555', error: 'ELEMENT_NOT_FOUND', strategy: 'retry', success: false });
-  const sug = memory.suggest('http://localhost:9555', 'ELEMENT_NOT_FOUND');
+  memory.record({ site: 'http://localhost:' + PORT + '', error: 'ELEMENT_NOT_FOUND', strategy: 'wait_then_resolve', success: true });
+  memory.record({ site: 'http://localhost:' + PORT + '', error: 'ELEMENT_NOT_FOUND', strategy: 'wait_then_resolve', success: true });
+  memory.record({ site: 'http://localhost:' + PORT + '', error: 'ELEMENT_NOT_FOUND', strategy: 'retry', success: false });
+  const sug = memory.suggest('http://localhost:' + PORT + '', 'ELEMENT_NOT_FOUND');
   ok(!!sug && sug.strategy === 'wait_then_resolve' && sug.successRate === 1, 'Memory 推荐成功率最高策略', JSON.stringify(sug));
 
   // ---- 8) Runtime 执行 Plan → /form SUCCESS ----
@@ -154,7 +155,7 @@ async function main() {
   vault.setProfileSecrets(TEST_PROFILE, { email: 'phase3@test.local', password: 'Phase3#Secret' });
   const ref = secretManager.createSecret({ profileId: TEST_PROFILE, type: 'email_password', site: 'test.local', label: 'p3' }).id;
   const task = taskManager.createTask({
-    name: 'phase3 integration', objective: '打开表单并完成注册', targetUrl: 'http://localhost:9555/form',
+    name: 'phase3 integration', objective: '打开表单并完成注册', targetUrl: 'http://localhost:' + PORT + '/form',
     profileId: TEST_PROFILE, executionMode: 'AUTONOMOUS', policy: { riskFloor: 'HIGH' }, secretRefs: [ref],
   });
   taskManager.start(task.id);
@@ -174,7 +175,7 @@ async function cleanup() {
   store.write('aiAttempts', store.read('aiAttempts', []).filter((a) => { const st = store.find('aiSteps', a.stepId); return st && !ids.includes(st.taskId); }));
   store.write('aiQueue', store.read('aiQueue', []).filter((x) => !ids.includes(x.taskId)));
   store.write('aiCredentials', store.read('aiCredentials', []).filter((x) => x.profileId !== TEST_PROFILE));
-  store.write('aiKnowledge', store.read('aiKnowledge', []).filter((x) => !x.site || x.site.indexOf('9555') === -1));
+  store.write('aiKnowledge', store.read('aiKnowledge', []).filter((x) => !x.site || x.site.indexOf(String(PORT)) === -1));
   vault.deleteProfileSecrets(TEST_PROFILE);
   db.deleteProfile(TEST_PROFILE);
   if (testSiteProc) { try { testSiteProc.kill(); } catch (e) {} }

@@ -22,6 +22,7 @@ const tools = require('../agent/tools');
 require('../agent/runtime');
 
 const testSite = require('./_testSite');
+const { PORT } = require('../test-site/port'); // C258 端口单一事实源
 const memoryRecord = require('../agent/intelligence/memoryRecord');
 const elementMemory = require('../agent/intelligence/elementMemory');
 const siteMemory = require('../agent/intelligence/siteMemory');
@@ -190,10 +191,10 @@ async function main() {
   semanticResolver.resolve = function (...a) { spyCount++; return origResolve.apply(this, a); };
 
   const runEvolve = async (name) => {
-    const t = taskManager.createTask({ name, objective: 'x', targetUrl: 'http://localhost:9555/evolve', profileId: PROFILE, executionMode: 'AUTONOMOUS', policy: { riskFloor: 'HIGH' } });
+    const t = taskManager.createTask({ name, objective: 'x', targetUrl: 'http://localhost:' + PORT + '/evolve', profileId: PROFILE, executionMode: 'AUTONOMOUS', policy: { riskFloor: 'HIGH' } });
     taskManager.attachPlan(t.id, {
       goal: name, steps: [
-        { id: 'nav', type: 'NAVIGATE', description: '打开', expectedOutcome: 'o', risk: 'LOW', action: { type: 'navigate', target: { url: 'http://localhost:9555/evolve' }, risk: 'LOW', verification: { type: 'page_change' } } },
+        { id: 'nav', type: 'NAVIGATE', description: '打开', expectedOutcome: 'o', risk: 'LOW', action: { type: 'navigate', target: { url: 'http://localhost:' + PORT + '/evolve' }, risk: 'LOW', verification: { type: 'page_change' } } },
         { id: 'click', type: 'ACT', description: '点击 submit 语义的 CTA', expectedOutcome: 'o', risk: 'MEDIUM', action: { type: 'click', target: { semantic: 'submit' }, risk: 'MEDIUM', verification: { type: 'page_change' } } },
       ],
     });

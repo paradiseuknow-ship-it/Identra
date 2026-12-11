@@ -16,6 +16,7 @@ const browserManager = require('../browserManager');
 const store = require('../agent/store');
 require('../agent/runtime'); // executor + diagnosis 集成
 const testSite = require('./_testSite'); // 带版本探针的 test-site 助手
+const { PORT } = require('../test-site/port'); // C258 端口单一事实源
 
 const diagnosisSchema = require('../agent/diagnosis/diagnosisSchema');
 const diagnosisEngine = require('../agent/diagnosis/diagnosisEngine');
@@ -116,10 +117,10 @@ async function main() {
   await makeProfile();
   // C140：**显式关闭 replan**（maxReplans=0）—— 否则「修复耗尽」的归宿取决于 replan 能否收敛
   // （LLM 可用性）：探针实测放开 replan 时 /empty 会被重规划收敛为 SUCCESS，断言随之漂移。
-  const t1 = taskManager.createTask({ name: 'p22', objective: 'x', targetUrl: 'http://localhost:9555/empty', profileId: PROFILE, executionMode: 'AUTONOMOUS', policy: { riskFloor: 'HIGH', maxReplans: 0 } });
+  const t1 = taskManager.createTask({ name: 'p22', objective: 'x', targetUrl: 'http://localhost:' + PORT + '/empty', profileId: PROFILE, executionMode: 'AUTONOMOUS', policy: { riskFloor: 'HIGH', maxReplans: 0 } });
   taskManager.attachPlan(t1.id, {
     goal: 'diag', steps: [
-      { id: 'nav', type: 'NAVIGATE', description: '打开', expectedOutcome: 'o', risk: 'LOW', action: { type: 'navigate', target: { url: 'http://localhost:9555/empty' }, risk: 'LOW', verification: { type: 'page_change' } } },
+      { id: 'nav', type: 'NAVIGATE', description: '打开', expectedOutcome: 'o', risk: 'LOW', action: { type: 'navigate', target: { url: 'http://localhost:' + PORT + '/empty' }, risk: 'LOW', verification: { type: 'page_change' } } },
       // C140 同源缺陷修复：原为 `verification: { type: 'none' }` —— `click` 在 schema/action.js 的
       // MUST_VERIFY 名单内，tools.execute 第 171-172 行对每个动作再校验一次 ⇒ 本动作恒被判
       // ACTION_INVALID，**根本没点出去**。断言不依赖点击成功（只判终态/诊断），故该缺陷长期隐身，

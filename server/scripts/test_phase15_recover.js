@@ -10,6 +10,7 @@
 // 注意：必须在 require agent 模块之前设置 FPB_DATA_DIR（storage/index.js 在 require 时
 // 求值 dataDir），因此本文件自启动：直接 node 运行，顶部先设 env 再 require。
 
+const { PORT } = require('../test-site/port'); // C258 端口单一事实源
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -32,7 +33,7 @@ async function t(name, fn) {
 
 function makeTask(id) {
   const task = {
-    id, name: 'r10_recover_test', objective: 'test', targetUrl: 'http://localhost:9555/form',
+    id, name: 'r10_recover_test', objective: 'test', targetUrl: 'http://localhost:' + PORT + '/form',
     profileId: null, executionMode: 'NORMAL', status: 'RUNNING',
     createdAt: Date.now(), currentExecutionId: null,
   };
@@ -49,22 +50,22 @@ async function main() {
   await t('1. checkpoint save→restore 结构化恢复包字段齐全', () => {
     checkpoint.save(TASK_ID, {
       executionId: 'exe_1', stepId: TASK_ID + '_step_001', attemptId: 'att_x',
-      url: 'http://localhost:9555/form?step=1',
-      lastVerifiedState: { url: 'http://localhost:9555/form?step=1', formFilled: true },
+      url: 'http://localhost:' + PORT + '/form?step=1',
+      lastVerifiedState: { url: 'http://localhost:' + PORT + '/form?step=1', formFilled: true },
       lastSuccessfulAction: { type: 'fill', target: { field: 'email' } },
     });
     const r = checkpoint.restore(TASK_ID);
     assert.ok(r, 'restore 应返回恢复包');
-    assert.strictEqual(r.url, 'http://localhost:9555/form?step=1');
+    assert.strictEqual(r.url, 'http://localhost:' + PORT + '/form?step=1');
     assert.strictEqual(r.stepId, TASK_ID + '_step_001');
     assert.strictEqual(r.lastSuccessfulAction.type, 'fill');
     assert.strictEqual(r.lastVerifiedState.formFilled, true);
   });
 
   await t('2. 多 checkpoint 时 restore 取最新（时间戳最大）', () => {
-    checkpoint.save(TASK_ID, { url: 'http://localhost:9555/form?step=2', stepId: TASK_ID + '_step_002' });
+    checkpoint.save(TASK_ID, { url: 'http://localhost:' + PORT + '/form?step=2', stepId: TASK_ID + '_step_002' });
     const r = checkpoint.restore(TASK_ID);
-    assert.strictEqual(r.url, 'http://localhost:9555/form?step=2');
+    assert.strictEqual(r.url, 'http://localhost:' + PORT + '/form?step=2');
     assert.strictEqual(r.stepId, TASK_ID + '_step_002');
   });
 
@@ -103,7 +104,7 @@ async function main() {
     assert.strictEqual(out.status, 0, '子进程应正常退出: ' + out.stderr.slice(0, 200));
     const r = JSON.parse(out.stdout);
     assert.strictEqual(r.ok, true);
-    assert.strictEqual(r.url, 'http://localhost:9555/form?step=2');
+    assert.strictEqual(r.url, 'http://localhost:' + PORT + '/form?step=2');
     assert.strictEqual(r.stepId, TASK_ID + '_step_002');
   });
 

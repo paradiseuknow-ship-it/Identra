@@ -19,9 +19,10 @@
 
 const provider = require('./provider');
 const { validatePlanStrict } = require('./schema/plan');
+const { BASE: TEST_SITE_BASE } = require('../test-site/port'); // C258：夹具站端口单一事实源
 
 function planForTask(task) {
-  const url = task.targetUrl || 'http://localhost:9555/form';
+  const url = task.targetUrl || TEST_SITE_BASE + '/form';
   const ref = (task.secretRefs && task.secretRefs.filter(Boolean)[0]) || null;
   // 凭据契约（与 planner.credentialContractViolations / PLAN_STRICT_INSTRUCTIONS 同源语义）：
   //   - 有凭据引用 → email/password 身份字段一律 credentialRef（禁止 value 编造）；
