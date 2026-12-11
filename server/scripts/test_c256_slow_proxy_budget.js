@@ -158,8 +158,8 @@ function shutdown(server) {
   ok('B3 socks 握手超时必须取自剩余量 leftMs()',
     /SocksClient\.createConnection\(\{[\s\S]{0,400}?timeout:\s*leftMs\(\)/.test(src), 'socks timeout not from leftMs');
   ok('B4 TLS 与 GET 也必须取剩余量（不得各拿满额）',
-    /tlsOver\(info\.socket,\s*IPIFY\.host,\s*leftMs\(\)\)/.test(src) &&
-    /httpGetOverSocket\(sock,\s*IPIFY\.host,\s*IPIFY\.path,\s*leftMs\(\)\)/.test(src));
+    /tlsOver\(info\.socket,\s*src\.host,\s*leftMs\(\)\)/.test(src) &&
+    /httpGetOverSocket\(sock,\s*src\.host,\s*src\.path,\s*leftMs\(\)\)/.test(src));
   ok('B5 策略预算必须同时受 0.8×attempt 与「attempt 剩余」双重约束（不得超预算）',
     /Math\.min\(Math\.floor\(attemptBudget\s*\*\s*0\.8\),\s*remainAttempt\)/.test(src));
   ok('B6 必须有 attempt 级截止时间（两策略共享同一份预算）',
