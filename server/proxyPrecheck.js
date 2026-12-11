@@ -110,10 +110,74 @@ async function testGoogle(upstream, hop) {
 }
 
 /**
+ * 把探测事实翻译成可执行结论（C265）。
+ *
+ * 旧逻辑只有一个 `ok`，且 `ok` 要求「出口 IP 必须解析成功」；于是
+ * 「SOCKS5 隧道已通、Google 已返回首页，只是 ipinfo.io 暂时不可达」会被
+ * 报成代理异常，还附带「建议换 country-xx」，把用户推向无谓换 IP。
+ *
+ * 判据必须分开两件事：
+ *   1) 链路是否通（Google 是否可达）；
+ *   2) 出口身份是否已知（IP / ASN 是否解析成功）。
+ * 第二件未知不能推翻第一件已证实的事实。
+ */
+function derivePrecheckVerdict(result) {
+  const r = result || {};
+  const g = r.google || null;
+  if (!g) {
+    return {
+      level: 'unknown', code: 'no_evidence', label: '预检证据不足',
+      advice: '没有取得 Google 可达性证据；先重试预检，不要据此判断代理失效。', changeIp: false,
+    };
+  }
+  if (g.reachable) {
+    if (g.blocked) {
+      return {
+        level: 'fail', code: 'google_blocked', label: 'Google 风控拦截',
+        advice: '隧道已通，但 Google 返回了验证码或异常流量页面；更换干净住宅出口，不要只改 session 后缀。',
+        changeIp: true,
+      };
+    }
+    if (r.type === 'hosting') {
+      return {
+        level: 'warn', code: 'hosting_egress', label: '出口为机房/数据中心 IP',
+        advice: 'Google 当前可达，但机房出口更容易被风控；注册或支付前建议更换干净住宅出口。',
+        changeIp: true,
+      };
+    }
+    if (!r.ip) {
+      return {
+        level: 'unknown', code: 'egress_unknown', label: '链路可用，出口 IP 未知',
+        advice: 'SOCKS5 隧道与 Google 均已连通，只是出口 IP 信息服务暂时不可达；这不是代理失效，不建议直接换 IP。',
+        changeIp: false,
+      };
+    }
+    return {
+      level: 'pass', code: 'healthy', label: '住宅出口且 Google 可达',
+      advice: '链路与出口身份均正常，可继续使用。', changeIp: false,
+    };
+  }
+
+  const err = String((g && g.error) || '').toLowerCase();
+  if (/auth|credential|password|username|407/.test(err)) {
+    return {
+      level: 'fail', code: 'auth_rejected', label: '代理认证被拒绝',
+      advice: '上游拒绝了用户名或密码；请更新代理凭据，换 IP 或 session 后缀无效。',
+      changeIp: false,
+    };
+  }
+  return {
+    level: 'fail', code: 'google_unreachable', label: 'Google 不可达',
+    advice: '代理隧道或 Google TLS/HTTP 请求失败；先检查代理状态与本地跳板，再决定是否更换出口。',
+    changeIp: false,
+  };
+}
+
+/**
  * 预检一个 SOCKS5 上游出口。
  * @param {{host:string,port:number,username?:string,password?:string}} upstream rola 上游
  * @param {{host:string,port:number}|null} hop 本机 v2ray 跳（默认 127.0.0.1:10808）
- * @returns {Promise<{ok:boolean,ip:?string,country:?string,asn:?string,org:?string,type:string,google:?{reachable:boolean,status?:number,isHome?:boolean,blocked?:boolean,error?:string}}>}
+ * @returns {Promise<{ok:boolean,verdict:object,ip:?string,country:?string,asn:?string,org:?string,type:string,google:?{reachable:boolean,status?:number,isHome?:boolean,blocked?:boolean,error?:string}}>}
  */
 async function precheckProxy(upstream, hop) {
   const result = { ok: false, ip: null, country: null, asn: null, org: null, type: 'unknown', google: null };
@@ -138,7 +202,9 @@ async function precheckProxy(upstream, hop) {
     && result.google
     && result.google.reachable
     && !result.google.blocked;
+  // C265：保留 ok 的旧严格语义（向后兼容），新增 verdict 区分「失败」与「未知」。
+  result.verdict = derivePrecheckVerdict(result);
   return result;
 }
 
-module.exports = { precheckProxy, classifyType };
+module.exports = { precheckProxy, classifyType, derivePrecheckVerdict };

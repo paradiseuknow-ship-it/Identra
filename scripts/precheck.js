@@ -50,10 +50,9 @@ const hop = { host: hh, port: Number(hp) };
   const r = await precheckProxy(upstream, hop);
   console.log(JSON.stringify(r, null, 2));
   console.log('');
-  if (r.type === 'hosting') console.log('⚠ 出口为机房/数据中心 IP，易被 Google 拉黑，建议更换 country-xx 或换干净住宅 IP。');
-  if (r.google && !r.google.reachable) console.log('⚠ 无法到达 Google，错误: ' + (r.google.error || '?'));
-  else if (r.google && r.google.blocked) console.log('⚠ 到达 Google 但被风控（验证码/异常流量）。');
-  else if (r.ok) console.log('✅ 预检通过：住宅出口 + Google 可达。');
+  const v = r.verdict;
+  console.log(`结论: ${v.level.toUpperCase()} / ${v.code} — ${v.label}`);
+  console.log(`建议: ${v.advice}`);
 })().catch((e) => {
   console.error('预检失败:', e.message);
   process.exit(1);

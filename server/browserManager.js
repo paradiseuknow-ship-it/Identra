@@ -1675,13 +1675,11 @@ async function _launchProfile(profile, proxies, opts) {
       // 命中脏 IP 时仅报警提示，不改启动行为。
       const upstream = { host: h, port: Number(p), username: rolaUser, password: rolaPass };
       precheckProxy(upstream, GLOBAL_SOCKS5_HOP).then((r) => {
-        if (!r.ok) {
-          const why = [];
-          if (r.type === 'hosting') why.push('出口为机房/数据中心 IP');
-          if (r.google && !r.google.reachable) why.push('Google 不可达(' + (r.google.error || '?') + ')');
-          else if (r.google && r.google.blocked) why.push('Google 被风控拦截');
-          if (!r.ip) why.push('出口 IP 未知');
-          console.warn(`[precheck] profile ${profile.id} 出口 ${r.ip || '?'} 类型=${r.type} 国家=${r.country || '?'} —— 建议换 country-xx：${why.join('；') || '异常'}`);
+        // C265：不再用一个要求「IP 必须已知」的 ok 代表所有异常。
+        // 链路已通但 ipinfo 不可达 ⇒ unknown，明确告诉用户这不是代理失效、不要换 IP。
+        const v = r.verdict;
+        if (v.level !== 'pass') {
+          console.warn(`[precheck] profile ${profile.id} 出口 ${r.ip || '?'} 类型=${r.type} 国家=${r.country || '?'} verdict=${v.level}/${v.code} —— ${v.label}；${v.advice}`);
         }
       }).catch(() => {});
     } else if (type === 'http' || type === 'https') {
