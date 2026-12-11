@@ -200,6 +200,11 @@ async function fetchEgressIpViaProxy(proxy, opts) {
   const attemptDeadline = Date.now() + attemptBudget;
   let lastErr;
   const triedSources = [];
+  // C261：**凭据被拒是确定性失败，与「换哪个目标源」无关** —— 同凭据对同一上游，
+  //   换源重试只会重复被拒。实测（2026-12-12，住宅 SOCKS5 凭据被上游拒）：
+  //   旧实现在同一上游上白连 **4 次**（每次 1.5s+），既拖长判定，也会让上游
+  //   把「反复认证失败」当风控信号（越试越封）。C250 只在协议层做了早停，漏了源层。
+  let authRejectedInSources = false;
   for (const src of EGRESS_SOURCES) {
     for (const s of src.strategies) {
       const remainAttempt = attemptDeadline - Date.now();
@@ -256,8 +261,11 @@ async function fetchEgressIpViaProxy(proxy, opts) {
         destroyQuietly(tlsSock);
         destroyQuietly(conn);
         destroyQuietly(socksSock);
+        // C261：同凭据换源必然同样被拒 ⇒ 立刻停止本 attempt 的其余源/策略
+        if (attemptKind(e) === 'socks_auth_rejected') { authRejectedInSources = true; break; }
       }
     }
+    if (authRejectedInSources) break;
   }
   const err = lastErr || new Error('proxy egress failed');
   err.triedSources = triedSources;
@@ -448,7 +456,13 @@ async function getEgressIp(proxy, opts) {
   // 保留最后一条原始错误文案（如 'proxy connect timeout'），既有排障口径继续可检索。
   let msg;
   if (conclusion === 'credentials_rejected') {
-    msg = '代理凭据被拒（' + detail + '）—— 账号/密码已过期或无效，请更新代理凭据后重试';
+    // C261：把「哪一层的凭据被拒」说清 —— SOCKS5 与 HTTP 是两套不同的配置面，
+    // 说错层会让用户去排查一份根本不存在的配置（真机：SOCKS5 凭据被拒，界面却报 http 407）。
+    msg = kinds.includes('socks_auth_rejected')
+      ? '代理凭据被拒（SOCKS5 认证被拒：' + detail + '）—— 用户名/密码无效或账号已停用，'
+        + '请更新代理凭据后重试；若换 IP、换 session 后缀都无效，即属账号级失效，'
+        + '请到服务商后台核对账号状态'
+      : '代理凭据被拒（' + detail + '）—— 账号/密码已过期或无效，请更新代理凭据后重试';
   } else if (conclusion === 'protocol_anomaly') {
     // 这一档的价值就在于**明确告诉用户别去改密码、别去换 IP**：认证已通过，
     // 坏的是该端口上代理实例的隧道能力。
@@ -517,6 +531,17 @@ async function detectProxyProtocol(proxy, opts) {
     : egressBudgetMs();
   const deadline = Date.now() + totalBudget;
   let lastErr = null;
+  // C261：**确定性凭据证据必须锁定，不得被后续协议尝试覆盖**。
+  //   真机（2026-12-12，住宅 SOCKS5 凭据被上游拒绝）现场：
+  //     socks5 尝试 → `Socks5 Authentication failed`（7.45s，结论本应为 credentials_rejected）
+  //     → 换 http 再试（同一组凭据、同一端口）→ 该网关对 HTTP 文本回 `407`
+  //     → 旧实现只留 lastErr ⇒ 最终报「代理凭据被拒（http proxy CONNECT rejected (407)）」。
+  //   用户看到的层级是错的（他根本没有 HTTP 代理），会去排查不存在的 HTTP 配置；
+  //   而 C257 已证明「407」在同一实例上是低价值证据（SOCKS5 端口对 HTTP 文本的连带应答）。
+  //   ⇒ 规则与 getEgressIp 内部一致：SOCKS5 认证被拒无条件锁定；HTTP 407 仅在
+  //     「此前没有任何协议异常证据」时才锁定；两者都没有才用 lastErr。
+  let lockedAuthErr = null;
+  let sawAnomaly = false;
   for (const type of types) {
     const remain = deadline - Date.now();
     // 剩余预算不足以再跑一次完整尝试 ⇒ 停止（而不是又开一份新预算）
@@ -526,9 +551,20 @@ async function detectProxyProtocol(proxy, opts) {
       if (ip) return { type, ip, error: null };
     } catch (e) {
       lastErr = e;
+      const kind = attemptKind(e);
+      if (kind === 'socks_auth_rejected') {
+        // 同一组凭据对同一上游：换协议重试必然同样被拒 ⇒ 直接锁定并结束（C250 早停的同一条理由）
+        if (!lockedAuthErr) lockedAuthErr = e;
+        break;
+      }
+      if (kind === 'http_auth_rejected') {
+        if (!lockedAuthErr && !sawAnomaly) lockedAuthErr = e;
+      } else if (kind === 'protocol_anomaly') {
+        sawAnomaly = true;
+      }
     }
   }
-  throw lastErr || new Error('proxy 两种协议均检测失败');
+  throw lockedAuthErr || lastErr || new Error('proxy 两种协议均检测失败');
 }
 
 // 通过代理检测出口 IP，并查询地理位置/时区/语言。
