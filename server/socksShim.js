@@ -30,6 +30,8 @@
  *      （同一时刻经 hop 的握手稳定）⇒ 两条路径各有失效场景，必须互为回退。
  *   ③ 直连 TCP 连续 3 次连不上（握手包被丢/被拒）⇒ 本会话后续改为 hop 优先，
  *      避免每条连接都先白等一次直连超时。
+ *   ④ 临时断开自动重试（C267）：这类代理不保证持续在线。两条路径都没建成时，在建隧道预算内
+ *      自动重试；连续被拒达到上限时停止重试，直到下一次成功（不给代理商加压）。
  */
 
 const net = require('net');
@@ -41,6 +43,14 @@ const DEFAULT_HANDSHAKE_MS = 12 * 1000;
 const DIRECT_TCP_CONNECT_MS = 3 * 1000;
 // C266：直连连续这么多次在 TCP 阶段失败，本会话后续改为 hop 优先。
 const DIRECT_TCP_FAIL_STREAK_TO_HOP = 3;
+// C267：临时断开的自动重试——最多再来这么多轮；只在建隧道预算的前一部分时间内发起，
+//   保证重试本身还在 12s 的握手计时之内（超时后不再为这条连接新建上游连接）。
+const TRANSIENT_RETRY_ROUNDS = 2;
+const TRANSIENT_RETRY_TIME_FRACTION = 0.6;
+const TRANSIENT_RETRY_BACKOFF_MS = [400, 900];
+// C267：自上一次认证成功以来连续被拒这么多次，就停止自动重试，直到下一次成功
+//   （等于单条连接的认证次数上限 1 + 2 轮重试：凭据失效时只多花第 1 条连接的时间）。
+const AUTH_REJECT_FAST_FAIL_N = 3;
 
 // 在已有 socket 上完成 SOCKS5 握手并 CONNECT 到 target（支持用户名密码认证）
 // 返回 { socket, leftover }
@@ -221,9 +231,16 @@ function startShim(upstream, options = {}) {
     // C266：归因留痕。此前上游拒绝凭据时产品侧没有任何记录，事后无法区分
     //   「代理商拒绝了这条代理的账号密码」与「本机网络/浏览器出问题」。
     authRejects: 0,
+    authEverOk: false,             // 本次会话是否至少认证成功过一次
+    consecutiveAuthRejects: 0,     // 自上次认证成功以来连续被拒的次数
     note(why) {
       if (!/auth failed/i.test(String(why || ''))) return;
       ctx.authRejects++;
+      ctx.consecutiveAuthRejects++;
+      if (ctx.consecutiveAuthRejects === AUTH_REJECT_FAST_FAIL_N) {
+        console.warn(`[shim] 上游连续拒绝认证 ${ctx.consecutiveAuthRejects} 次 —— 已停止自动重试；`
+          + '这是代理商一侧中断了该代理，稍后重试或重新启动环境即可，不需要换 IP');
+      }
       if ([1, 3, 10, 50, 200].includes(ctx.authRejects)) {
         console.warn(`[shim] 上游拒绝认证（用户名或密码被拒）累计 ${ctx.authRejects} 次，同期建成 ${stats.ok} 条 —— `
           + '这是代理商一侧拒绝了该代理的凭据，不是本机网络问题，也不是浏览器把出口 IP「用坏」了');
@@ -231,6 +248,8 @@ function startShim(upstream, options = {}) {
     },
   };
   stats.authRejects = 0;
+  stats.retried = 0;    // C267：做过自动重试的连接数
+  stats.recovered = 0;  // C267：重试后建成的连接数
   stats.order = ctx.preferHop ? 'hop-first' : 'direct-first';
   stats.flippedToHop = 0;
   function trackUpstream(sk) {
@@ -402,12 +421,40 @@ function serveClient(client, upstream, options, handshakeMs, stats, trackUpstrea
     };
     // C266：先走首选路径，失败再走另一条（只有一条时失败即失败）。
     //   隐式 hop：直连 → hop；显式 hop 或直连连续连不上：hop → 直连。
-    const order = hopProxy ? (ctx.preferHop ? [hopProxy, null] : [null, hopProxy]) : [null];
-    const run = (i) => {
-      if (i >= order.length) { if (!abortedNow()) fail(0x01, 'upstream_failed'); return; }
+    // 每一轮按当时的偏好取一次顺序；本轮内各级沿用同一个数组（顺序在途中可能被翻转，
+    // 若每级重新取，翻转后的数组会让同一轮重复去撞同一条路径）。
+    const currentOrder = () => (hopProxy ? (ctx.preferHop ? [hopProxy, null] : [null, hopProxy]) : [null]);
+    // C267：两条路径都没建成时的「临时断开」重试。
+    //   用户说明（2026-12-12）：这类代理不保证持续在线，会临时断开。实测同一凭据在空闲状态下
+    //   20 次连接有 4 次被拒、其余正常 —— 如果把每一次失败都直接交给网页，表现就是页面时好时坏。
+    //   判据（避免对确实失效的凭据反复重试、加重代理商侧的拒绝）：
+    //     · 自上一次认证成功以来连续被拒达到上限 ⇒ 停止重试，直到下一次成功
+    //       （凭据确实失效时：第 1 条连接用满重试额度，之后每条只认证 1 次，不给代理商加压）；
+    //     · 其余失败（握手包被丢、连接被拒、连接被重置、偶发认证被拒）⇒ 在建隧道预算内重试。
+    const startedAt = Date.now();
+    let round = 0;
+    const run = (i, lastWhy, roundOrder) => {
+      if (settled || clientGone) return;
+      const order = roundOrder || currentOrder();
+      if (i >= order.length) {
+        const authFail = /auth failed/i.test(String(lastWhy || ''));
+        const hardAuthFail = authFail && ctx.consecutiveAuthRejects >= AUTH_REJECT_FAST_FAIL_N;
+        const elapsed = Date.now() - startedAt;
+        if (!hardAuthFail && round < TRANSIENT_RETRY_ROUNDS && elapsed < handshakeMs * TRANSIENT_RETRY_TIME_FRACTION) {
+          round++;
+          if (round === 1) stats.retried++;
+          setTimeout(() => { if (!abortedNow()) run(0, ''); }, TRANSIENT_RETRY_BACKOFF_MS[Math.min(round, TRANSIENT_RETRY_BACKOFF_MS.length) - 1]);
+          return;
+        }
+        if (!abortedNow()) fail(0x01, 'upstream_failed');
+        return;
+      }
       const hop = order[i];
       tryConnect(hop, host, port, onSocket)
         .then((remote) => {
+          ctx.authEverOk = true;
+          ctx.consecutiveAuthRejects = 0;
+          if (round > 0) stats.recovered++;
           if (hop === null) ctx.directTcpFailStreak = 0;
           return setupPipe(remote, leftover);
         })
@@ -423,10 +470,10 @@ function serveClient(client, upstream, options, handshakeMs, stats, trackUpstrea
               stats.order = 'hop-first';
             }
           }
-          run(i + 1);
+          run(i + 1, why, order);
         });
     };
-    run(0);
+    run(0, '');
   }
 
   client.on('data', onData);

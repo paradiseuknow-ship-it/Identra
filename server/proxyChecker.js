@@ -582,11 +582,15 @@ async function getEgressIp(proxy, opts) {
   if (conclusion === 'credentials_rejected') {
     // C261：把「哪一层的凭据被拒」说清 —— SOCKS5 与 HTTP 是两套不同的配置面，
     // 说错层会让用户去排查一份根本不存在的配置（真机：SOCKS5 凭据被拒，界面却报 http 407）。
+    // C267：用户说明这类代理不保证持续在线、会临时断开；实测同一凭据空闲时也是时断时续。
+    //   所以这里不再把一次被拒直接定性为凭据失效 —— 先告诉用户稍后重试、不用换 IP，
+    //   持续被拒再引导去更新凭据。
     msg = kinds.includes('socks_auth_rejected')
-      ? '代理凭据被拒（SOCKS5 认证被拒：' + detail + '）—— 用户名/密码无效或账号已停用，'
-        + '请更新代理凭据后重试；若换 IP、换 session 后缀都无效，即属账号级失效，'
-        + '请到服务商后台核对账号状态'
-      : '代理凭据被拒（' + detail + '）—— 账号/密码已过期或无效，请更新代理凭据后重试';
+      ? '代理凭据被拒（SOCKS5 认证被拒：' + detail + '）—— 代理商当前拒绝了这条代理的用户名/密码。'
+        + '这类代理不保证持续在线，可能只是临时中断：稍等后重试即可，不需要换 IP；'
+        + '若持续被拒，请更新代理凭据后重试，或到服务商后台核对账号状态'
+      : '代理凭据被拒（' + detail + '）—— 代理商当前拒绝了这条代理的账号/密码。'
+        + '这类代理不保证持续在线，可能只是临时中断：稍等后重试即可，不需要换 IP；若持续被拒，请更新代理凭据后重试';
   } else if (conclusion === 'protocol_anomaly') {
     // 这一档的价值就在于**明确告诉用户别去改密码、别去换 IP**：认证已通过，
     // 坏的是该端口上代理实例的隧道能力。
@@ -597,7 +601,9 @@ async function getEgressIp(proxy, opts) {
       + '换 IP 或改密码都无效，请更换端口或新建会话，或联系代理服务商';
   } else {
     msg = '代理出口不可达（' + attempts.length + ' 次尝试 / ' + (spent / 1000).toFixed(1) + 's）：' + detail
-      + (lastErr && lastErr.message ? '；最后错误 ' + lastErr.message : '');
+      + (lastErr && lastErr.message ? '；最后错误 ' + lastErr.message : '')
+      // C267：这类代理不保证持续在线 —— 不可达多数是临时断开，先重试，不要据此换 IP。
+      + '。这类代理不保证持续在线，可能只是临时断开：稍等后重试即可，不需要换 IP';
   }
   const budgetErr = new Error(msg);
   budgetErr.attempts = attempts;

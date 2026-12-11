@@ -162,7 +162,7 @@ function derivePrecheckVerdict(result) {
   if (/auth|credential|password|username|407/.test(err)) {
     return {
       level: 'fail', code: 'auth_rejected', label: '代理认证被拒绝',
-      advice: '上游拒绝了用户名或密码；请更新代理凭据，换 IP 或 session 后缀无效。',
+      advice: '上游当前拒绝了用户名或密码。这类代理不保证持续在线，可能只是临时中断：稍等后重试即可，不需要换 IP；若持续被拒，请更新代理凭据。',
       changeIp: false,
     };
   }

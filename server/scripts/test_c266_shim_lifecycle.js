@@ -290,7 +290,8 @@ async function withWarn(fn) {
     const up = await fakeUpstream({ authReject: true });
     const shim = await SHIM.startShim({ host: '127.0.0.1', port: up.port, ...UP_AUTH }, {});
     const lines = await withWarn(async () => { const r = await once(shim.port); ok('C1 上游拒绝认证时浏览器拿到失败应答', r.rep === 1, 'rep=' + r.rep); });
-    ok('C1b 产品侧留下「上游拒绝认证」的记录', lines.some((l) => /上游拒绝认证/.test(l)) && shim.stats.authRejects === 1,
+    // C267 起，上游拒绝认证会被当作临时断开自动重试：单条连接最多认证 3 次（1 + 2 轮重试）。
+    ok('C1b 产品侧留下「上游拒绝认证」的记录', lines.some((l) => /上游拒绝认证/.test(l)) && shim.stats.authRejects === 3,
       JSON.stringify({ lines: lines.length, authRejects: shim.stats.authRejects }));
     ok('C1c 记录文案说明这是代理商拒绝凭据', lines.some((l) => /代理商/.test(l)), lines.join(' | ').slice(0, 120));
     shim.server.close(); up.srv.close();
