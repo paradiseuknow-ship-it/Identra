@@ -142,4 +142,23 @@ app.get('/', (req, res) => res.send(PAGE('Test Site Home', '<h1>Test Site</h1><u
 const PORT = 9555;
 const VERSION = 10; // 递增版本号：测试脚本据此检测"残留旧进程"（C140：新增 /renamed-nav·/renamed-done·/flaky4-reset）
 app.get('/ping', (req, res) => res.json({ ok: true, version: VERSION }));
-app.listen(PORT, () => console.log(`[test-site] v${VERSION} http://localhost:${PORT}`));
+// C257：**归因更正** —— 本夹具站起不来，真因是**端口 9555 落在 Windows 保留区间**，
+//   与「绑定 0.0.0.0」无关：实测（2026-12-11）`netsh int ipv4 show excludedportrange
+//   protocol=tcp` 给出 Hyper-V/WinNAT 动态保留段 `9553–9652`，9555 正在其中 ⇒ 任何进程
+//   绑定都回 `listen EACCES: permission denied`（绑 127.0.0.1 同样 EACCES，已实测）。
+//   对照：8899 / 8788 可绑，18080 是 EADDRINUSE（端口可用、只是被占）⇒ 不是全局禁绑。
+//   该保留段会随系统重启/网络配置**漂移**（文件头注释当年避开的 8446~9061 已不再是它），
+//   所以历史上（C254/C255）依赖它的 4 个 agent 套件是绿的、本轮整批
+//   「无统计行」9.8s 假红 —— 是宿主漂移，不是代码回归。
+//   ⇒ 根治（改端口为可配置）需同步 provider.mock.js 与 6 个测试里的十来处
+//   `localhost:9555` 字面量，属独立立项，不在本批次内做。
+// 同时保留两项零风险改进：
+//   ① 绑 loopback 而非 0.0.0.0 —— 这是测试夹具，没有理由监听全网卡（最小暴露）；
+//   ② 监听失败显式报出 —— 否则只表现为「端口不可用」，排障要绕远路（本次实测踩到）。
+// 注意：error 必须挂在 `listen()` 返回的 http.Server 上，**不能**挂在 express app 上
+// （app 与 server 是两个对象，挂 app 完全收不到 listen 失败 ⇒ 仍是 unhandled error）。
+const srv = app.listen(PORT, '127.0.0.1', () => console.log(`[test-site] v${VERSION} http://localhost:${PORT}`));
+srv.on('error', (e) => {
+  console.error('[test-site] 监听失败 ' + PORT + ': ' + (e && e.code) + ' ' + ((e && e.message) || ''));
+  process.exit(1);
+});
