@@ -200,6 +200,9 @@ async function fetchEgressIpViaProxy(proxy, opts) {
   const attemptDeadline = Date.now() + attemptBudget;
   let lastErr;
   const triedSources = [];
+  // C263：字节层证据（每个 attempt 只取一次）。取到后 attemptKind 优先用它，
+  // 这样「库文案说隧道异常、字节说认证被拒」时以字节为准。
+  let layerEvidence = null;
   // C261：**凭据被拒是确定性失败，与「换哪个目标源」无关** —— 同凭据对同一上游，
   //   换源重试只会重复被拒。实测（2026-12-12，住宅 SOCKS5 凭据被上游拒）：
   //   旧实现在同一上游上白连 **4 次**（每次 1.5s+），既拖长判定，也会让上游
@@ -261,6 +264,20 @@ async function fetchEgressIpViaProxy(proxy, opts) {
         destroyQuietly(tlsSock);
         destroyQuietly(conn);
         destroyQuietly(socksSock);
+        // C263：只在**归因不明**时补一次字节层探测。条件严格限定为 socks5 + 库文案被判成
+        // protocol_anomaly —— 因为库正是在这一档把「认证被拒」说成「隧道异常」。
+        // 标准认证拒绝路径（库报 Authentication failed）不触发，因此 C261 的
+        // 「认证被拒只连一次上游」判据（conns=1）不受影响。
+        if (parts.type === 'socks5' && !layerEvidence && attemptKind(e) === 'protocol_anomaly') {
+          const left = Math.max(1500, Math.min(3000, attemptDeadline - Date.now()));
+          const ev = await probeSocksLayers(parts, { host: src.host, port: s.port }, left);
+          layerEvidence = ev;
+          e.layerEvidence = ev;
+          if (ev && ev.verdict && ev.verdict !== 'tunnel_ok') {
+            console.warn('[proxy] 字节层探测纠正归因: ' + ev.verdict + '（' + (ev.note || '') + '）'
+              + ' 库原始文案=' + String((e && e.message) || e).slice(0, 80));
+          }
+        }
         // C261：同凭据换源必然同样被拒 ⇒ 立刻停止本 attempt 的其余源/策略
         if (attemptKind(e) === 'socks_auth_rejected') { authRejectedInSources = true; break; }
       }
@@ -299,7 +316,114 @@ const HTTP_AUTH_REJECTED_RE = /\b407\b|Proxy Authentication Required/i;
 // 也不是「不可达」（TCP 明明通了）。
 const PROTOCOL_ANOMALY_RE = /SocksClient internal error|Socket closed|no accepted authentication type|proxy rejected connection|CONNECT rejected(?!.*\b407\b)/i;
 
-function attemptKind(err) {
+// C263 真实缺陷（2026-12-12）：归因建在**库的错误文案**上，而那句话不区分阶段。
+//   真机取证（住宅 SOCKS5 51.79.193.11:8999，手工走协议字节）：
+//     L1 TCP OK 410ms → L2 greeting 应答 `05 02`（要求用户名密码）
+//     → L3 认证应答 `01 01` ⇒ **认证被拒**
+//   而同一时刻 `socks` 库报的是 `Socks5 proxy rejected connection - Failure`，
+//   正好命中 PROTOCOL_ANOMALY_RE ⇒ 被判为 protocol_anomaly ⇒ 界面告诉用户
+//   「认证已通过、但无法建立隧道，请更换端口或新建会话」——
+//   而正确动作是「核对账号状态 / 换凭据」。用户因此被反复引去换 IP、换端口、新建会话。
+//   ⚠ 为什么不能只补一条正则：库在**认证被拒**与**CONNECT 被拒**两种情况下报同一条文案，
+//   任何基于文案的判据都必然在其中一种场景说反话。判据必须建在**协议字节**上（C257 教训）。
+// 本函数只做一件事：手工握手取字节，回答「到底卡在哪一层」。不建隧道、不取数据。
+//   verdict: tcp_failed | credentials_rejected | connect_rejected | tunnel_ok
+function probeSocksLayers(parts, target, timeoutMs) {
+  return new Promise((resolve) => {
+    const out = { verdict: null, method: null, authRep: null, rep: null, note: '' };
+    const t = Math.max(1200, Number(timeoutMs) || 3000);
+    let sock = null;
+    let settled = false;
+    let buf = Buffer.alloc(0);
+    let stage = 'greet';
+    let timer = null;
+    const finish = (verdict, note) => {
+      if (settled) return;
+      settled = true;
+      out.verdict = verdict;
+      if (note) out.note = note;
+      if (timer) clearTimeout(timer);
+      try { if (sock) sock.destroy(); } catch (e) {}
+      resolve(out);
+    };
+    const sendConnect = () => {
+      const th = Buffer.from(String(target && target.host || 'example.com'), 'utf8');
+      const port = Number(target && target.port) || 443;
+      sock.write(Buffer.concat([
+        Buffer.from([0x05, 0x01, 0x00, 0x03, th.length]), th,
+        Buffer.from([(port >> 8) & 0xff, port & 0xff]),
+      ]));
+    };
+    const onData = (d) => {
+      buf = Buffer.concat([buf, d]);
+      if (stage === 'greet') {
+        if (buf.length < 2) return;
+        if (buf[0] !== 0x05) return finish('connect_rejected', 'greeting 版本字节非 0x05: ' + buf[0]);
+        out.method = buf[1];
+        buf = buf.slice(2);
+        if (out.method === 0xff) return finish('credentials_rejected', '代理拒绝所有可用认证方法（05 FF）');
+        if (out.method === 0x02) {
+          const u = Buffer.from(String(parts.username || ''), 'utf8');
+          const pw = Buffer.from(String(parts.password || ''), 'utf8');
+          stage = 'auth';
+          sock.write(Buffer.concat([Buffer.from([0x01, u.length]), u, Buffer.from([pw.length]), pw]));
+          return;
+        }
+        stage = 'connect';
+        sendConnect();
+        return;
+      }
+      if (stage === 'auth') {
+        if (buf.length < 2) return;
+        out.authRep = buf[1];
+        buf = buf.slice(2);
+        if (out.authRep !== 0x00) {
+          const hh = out.authRep.toString(16).padStart(2, '0');
+          return finish('credentials_rejected', '认证应答 01 ' + hh);
+        }
+        stage = 'connect';
+        sendConnect();
+        return;
+      }
+      if (stage === 'connect') {
+        if (buf.length < 2) return;
+        out.rep = buf[1];
+        if (out.rep === 0x00) return finish('tunnel_ok', 'CONNECT 成功');
+        return finish('connect_rejected', 'CONNECT 应答 REP=' + out.rep);
+      }
+    };
+    const onErr = (e) => {
+      // 认证已通过之后的断开 ⇒ 隧道建立失败；之前 ⇒ 连不上/握手不可用。
+      if (stage === 'connect') return finish('connect_rejected', 'CONNECT 阶段被断开 ' + ((e && e.code) || ''));
+      finish('tcp_failed', 'TCP/握手错误 ' + ((e && e.code) || ''));
+    };
+    try {
+      sock = net.connect({ host: parts.host, port: parts.port });
+    } catch (e) {
+      return finish('tcp_failed', 'connect 抛出 ' + ((e && e.code) || ''));
+    }
+    timer = setTimeout(() => finish(stage === 'connect' ? 'connect_rejected' : 'tcp_failed', '阶段超时 ' + t + 'ms'), t);
+    if (timer.unref) timer.unref();
+    sock.setTimeout(t, () => finish(stage === 'connect' ? 'connect_rejected' : 'tcp_failed', 'socket 超时 ' + t + 'ms'));
+    sock.once('connect', () => sock.write(Buffer.from([0x05, 0x02, 0x00, 0x02])));  // 声明：无认证 + 用户名密码
+    sock.once('error', onErr);
+    sock.once('close', () => {
+      if (!settled) onErr({ code: 'CLOSED' });
+    });
+    sock.on('data', onData);
+  });
+}
+
+function attemptKind(err, evidence) {
+  // C263：**字节证据优先**。理由见 probeSocksLayers 的注释 —— `socks` 库对
+  // 「认证被拒」与「CONNECT 被拒」报同一句话，只靠它的文案必然把两者的归因弄反。
+  const ev = evidence || (err && err.layerEvidence);
+  if (ev && ev.verdict) {
+    if (ev.verdict === 'credentials_rejected') return 'socks_auth_rejected';
+    if (ev.verdict === 'connect_rejected') return 'protocol_anomaly';
+    if (ev.verdict === 'tcp_failed') return 'unreachable';
+    // tunnel_ok 表示探测时隧道居然通了（偶发）⇒ 不据此改写归因，交回文案判据。
+  }
   const s = String((err && err.message) || err || '');
   if (SOCKS_AUTH_REJECTED_RE.test(s)) return 'socks_auth_rejected';
   if (HTTP_AUTH_REJECTED_RE.test(s)) return 'http_auth_rejected';
@@ -648,4 +772,7 @@ async function resolveProxyType(proxy) {
   return preferred; // 都连不通则沿用用户所选
 }
 
-module.exports = { checkProxy, checkProxyGeo, getEgressIp, getProxyEgressGeo, resolveProxyType, waitForConnect, socksProxyInfo, egressBudgetMs, proxyCheckBudgetMs, profileIntegrityBudgetMs, detectProxyProtocol, tlsOver, isAuthRejected };
+module.exports = { checkProxy, checkProxyGeo, getEgressIp, getProxyEgressGeo, resolveProxyType, waitForConnect, socksProxyInfo, egressBudgetMs, proxyCheckBudgetMs, profileIntegrityBudgetMs, detectProxyProtocol, tlsOver, isAuthRejected,
+  // C263：字节层探测与归因分类器 —— 导出以便守护测试**真实执行**而不是只能静态断言
+  // （拒绝"用正则断言代码文本"这种会真空绿的测法）。
+  probeSocksLayers, attemptKind };
