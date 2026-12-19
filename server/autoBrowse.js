@@ -23,7 +23,13 @@ const DEFAULT_MIN_SECONDS = 30;
 const DEFAULT_MAX_SECONDS = 60;
 const DEFAULT_FREQUENCY = 'always';
 const VALID_FREQUENCIES = ['always', 'firstOnly'];
-const PAGE_LOAD_TIMEOUT_MS = 30000;
+const PAGE_LOAD_TIMEOUT_MS = 90000; // C273：30s 太紧，慢网下常误判「加载失败」→ 90s
+const PAGE_LOAD_MAX_ATTEMPTS = 2; // C273：超时/报错后再试 1 次
+const PAGE_LOAD_RETRY_DELAY_MS = 4000;
+const LOAD_SETTLE_TIMEOUT_MS = 20000; // domcontentloaded 后再等 load 的上限（不阻塞、失败忽略）
+const BLANK_SETTLE_MAX_MS = 15000; // C273：页面还白着（无正文）时最多再等这么久
+const BLANK_POLL_MS = 1500;
+const BLANK_MIN_TEXT = 5; // 正文字符数低于此值视为「白屏/尚未渲染」
 const SCROLL_MIN_MS = 4000;
 const SCROLL_MAX_MS = 8000;
 
@@ -364,6 +370,74 @@ async function dwellWithScroll(tab, stayMs, timing) {
   }
 }
 
+// 探测页面当前是否有可见正文（用于判断是否白屏/仍在加载）。
+// 返回 {href, ready, textLen}；页面已关闭/无法执行时返回 null（调用方按「未知」处理，不等待、不判失败）。
+async function probeContent(tab) {
+  if (!tab || typeof tab.evaluate !== 'function') return null;
+  try {
+    const r = await tab.evaluate(() => {
+      const b = document.body;
+      const txt = b ? String(b.innerText || b.textContent || '') : '';
+      return { href: String(location.href || ''), ready: String(document.readyState || ''), textLen: txt.trim().length };
+    });
+    if (!r || typeof r !== 'object') return null;
+    return { href: String(r.href || ''), ready: String(r.ready || ''), textLen: Number(r.textLen) || 0 };
+  } catch (e) {
+    return null;
+  }
+}
+
+// C273：goto 成功后再「等稳」一点，避免慢网/SPA 刚 domcontentloaded 时还是白屏：
+//   ① 若 page 支持 waitForLoadState，等 load（最多 LOAD_SETTLE_TIMEOUT_MS，超时忽略）；
+//   ② 若正文仍为空（< BLANK_MIN_TEXT），每 BLANK_POLL_MS 复查一次，最多再等 BLANK_SETTLE_MAX_MS。
+// 一直白着也不判失败——直接进入停留（停留期间还会继续滚动，给页面时间渲染）。
+async function settleAfterLoad(tab, timing) {
+  const t = timing || defaultTiming();
+  if (tab && typeof tab.waitForLoadState === 'function') {
+    try { await tab.waitForLoadState('load', { timeout: LOAD_SETTLE_TIMEOUT_MS }); } catch (e) { /* 资源慢/页面被关：忽略 */ }
+  }
+  const first = await probeContent(tab);
+  // 探测不到（假页面/页面已关）或已经有正文 → 不用等
+  if (!first || first.textLen >= BLANK_MIN_TEXT) return { waitedMs: 0, blank: first ? false : null };
+  const start = t.now();
+  const deadline = start + BLANK_SETTLE_MAX_MS;
+  let last = first;
+  while (last.textLen < BLANK_MIN_TEXT && t.now() < deadline) {
+    const left = deadline - t.now();
+    try { await t.sleep(Math.min(BLANK_POLL_MS, left)); } catch (e) { break; }
+    const p = await probeContent(tab);
+    if (!p) break; // 页面被关/无法探测：不再等
+    last = p;
+  }
+  return { waitedMs: Math.max(0, t.now() - start), blank: last.textLen < BLANK_MIN_TEXT };
+}
+
+// C273：单页加载（带重试）。返回 { loaded, attempts, error }。
+//   · 首次 goto 超时/报错：先看页面是不是其实已经有正文（慢网里 goto 等 domcontentloaded 超时，但页面其实已渲染）
+//     → 有内容就算加载成功，不再重试；
+//   · 否则等 PAGE_LOAD_RETRY_DELAY_MS 后重试一次（最多 PAGE_LOAD_MAX_ATTEMPTS 次）；
+//   · 全部失败才返回 loaded=false（由调用方跳过且不计数）。
+async function loadWithRetry(tab, url, timing) {
+  const t = timing || defaultTiming();
+  let lastErr = null;
+  for (let attempt = 1; attempt <= PAGE_LOAD_MAX_ATTEMPTS; attempt++) {
+    try {
+      await tab.goto(url, { timeout: PAGE_LOAD_TIMEOUT_MS, waitUntil: 'domcontentloaded' });
+      return { loaded: true, attempts: attempt, error: null };
+    } catch (e) {
+      lastErr = e;
+      const p = await probeContent(tab);
+      if (p && p.href && p.href !== 'about:blank' && p.textLen >= BLANK_MIN_TEXT) {
+        return { loaded: true, attempts: attempt, error: null, viaContent: true };
+      }
+      if (attempt < PAGE_LOAD_MAX_ATTEMPTS) {
+        try { await t.sleep(PAGE_LOAD_RETRY_DELAY_MS); } catch (_) { /* 忽略 */ }
+      }
+    }
+  }
+  return { loaded: false, attempts: PAGE_LOAD_MAX_ATTEMPTS, error: shortErr(lastErr) };
+}
+
 async function execute(profile, deps) {
   const id = profile && profile.id;
   if (!id) return { skipped: 'no_profile' };
@@ -418,13 +492,16 @@ async function execute(profile, deps) {
         break;
       }
       state.phase = 'loading';
-      try {
-        await tab.goto(link.url, { timeout: PAGE_LOAD_TIMEOUT_MS, waitUntil: 'domcontentloaded' });
-      } catch (e) {
-        // 单页 30s 超时或报错：跳过并继续下一个（不计入 visitCount）；已开的标签页保持打开不关闭
-        state.results.push({ id: link.id, taskGroup: link.taskGroup, url: link.url, ok: false, error: shortErr(e) });
+      // C273：90s 超时 + 失败重试 1 次；超时后若页面其实已有正文也算加载成功
+      const load = await loadWithRetry(tab, link.url, timing);
+      if (!load.loaded) {
+        // 重试后仍失败：跳过并继续下一个（不计入 visitCount）；已开的标签页保持打开不关闭
+        state.results.push({ id: link.id, taskGroup: link.taskGroup, url: link.url, ok: false, error: load.error || 'load_failed' });
         continue;
       }
+      // C273：等页面真正出内容（load + 白屏复查），慢网下多给页面一点时间
+      state.phase = 'settling';
+      await settleAfterLoad(tab, timing);
       state.phase = 'dwelling';
       const stayMs = Math.round((cfg.minSeconds + timing.random() * (cfg.maxSeconds - cfg.minSeconds)) * 1000);
       const dwelled = await dwellWithScroll(tab, stayMs, timing);
@@ -516,9 +593,12 @@ function isRunning(profileId) {
 
 module.exports = {
   DEFAULT_MIN_SECONDS, DEFAULT_MAX_SECONDS, DEFAULT_FREQUENCY, VALID_FREQUENCIES,
-  PAGE_LOAD_TIMEOUT_MS, SCROLL_MIN_MS, SCROLL_MAX_MS,
+  PAGE_LOAD_TIMEOUT_MS, PAGE_LOAD_MAX_ATTEMPTS, PAGE_LOAD_RETRY_DELAY_MS,
+  LOAD_SETTLE_TIMEOUT_MS, BLANK_SETTLE_MAX_MS, BLANK_POLL_MS, BLANK_MIN_TEXT,
+  SCROLL_MIN_MS, SCROLL_MAX_MS,
   isHttpUrl, parseImportUrls, normalizeConfig, validateConfig,
   pickBalanced, shuffle, resolveGroups, selectLinks, summarizeGroups, newLink, makeLinkId,
   execute, maybeStart, status, isRunning, dwellWithScroll,
+  probeContent, settleAfterLoad, loadWithRetry,
   buildNoticeHtml, openNoticeTab,
 };

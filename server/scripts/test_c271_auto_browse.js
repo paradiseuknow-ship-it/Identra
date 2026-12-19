@@ -9,12 +9,14 @@
  *      resetAutoBrowseCounts
  *   3. execute 执行器（注入假 page/session/timing，离线跑完整流程，不需要真 Chromium）：
  *      · 每组各抽 1 条 → 3 条；每条链接各 newPage() 一个新标签页，访问完不关闭（全部保留），context 也不关闭；
- *      · 单页超时/报错跳过且不计数（该标签页同样保留）；每次完整停留后 increment 一次；
+ *      · 单页反复超时/报错才跳过且不计数（该标签页同样保留）；每次完整停留后 increment 一次；
  *      · 停留期间按 4~8s 间隔调用 evaluate 做 window.scrollBy 平滑滚动；
  *      · 仅首次（firstOnly）全部访问完毕后 markExecuted；再次执行被 skipped；
  *      · 中途页面/浏览器关闭（evaluate 抛错）→ 不抛异常、不计数、静默结束（lastRun.completedAll=false）；
  *      · 结束后 status().lastRun 记录摘要（completedAll / done / total / failed）供前端弹「已完成」；
  *      · disabled → skipped。
+ *   4. C273 慢网容忍：90s 加载超时、超时/报错先看页面是否已有正文、否则等 4s 重试 1 次；
+ *      goto 成功后等 load + 白屏复查（最多 15s），一直白屏也照常进入停留不判失败。
  */
 const os = require('os');
 const path = require('path');
@@ -45,38 +47,82 @@ function fakeTiming() {
 }
 
 function makeSession(opts = {}) {
-  const log = { gotos: [], evals: 0, closed: false, htmls: [] };
+  const log = { gotos: [], evals: 0, closed: false, htmls: [], waitStates: 0 };
   const pages = []; // 每次 newPage 建一个独立假标签页（记录各自的 goto/evaluate/setContent/close）
   const stats = { newPageCalls: 0, contextClosed: false };
   const context = {
     async newPage() {
       stats.newPageCalls++;
-      const pl = { gotos: [], evals: 0, closed: false, html: null };
+      const pl = { gotos: [], evals: 0, closed: false, html: null, probes: 0, lastUrl: '', waitStates: 0 };
+      const failOnceLeft = new Map();
       const page = {
         async goto(url) {
-          log.gotos.push(url); pl.gotos.push(url);
+          log.gotos.push(url); pl.gotos.push(url); pl.lastUrl = String(url);
           if (opts.failUrls && opts.failUrls.some((x) => url.includes(x))) {
-            throw new Error('page.goto: Timeout 30000ms exceeded.');
+            throw new Error('page.goto: Timeout ' + ab.PAGE_LOAD_TIMEOUT_MS + 'ms exceeded.');
+          }
+          if (opts.failOnceUrls && opts.failOnceUrls.some((x) => url.includes(x)) && !failOnceLeft.get(url)) {
+            failOnceLeft.set(url, 1);
+            throw new Error('page.goto: Timeout ' + ab.PAGE_LOAD_TIMEOUT_MS + 'ms exceeded.');
           }
           return null;
         },
         async setContent(html) {
           pl.html = String(html); log.htmls.push(String(html));
         },
-        async evaluate() {
+        async evaluate(...args) {
           log.evals++; pl.evals++;
           if (opts.throwOnEval) throw new Error('Target page, context or browser has been closed');
-          return null;
+          if (args.length <= 1) {
+            // probeContent 调用（单参：探测函数）；滚动调用会额外传 dy（两参）
+            pl.probes++;
+            if (typeof opts.probe === 'function') {
+              const r = opts.probe(pl.probes, pl);
+              if (r instanceof Error) throw r;
+              return r;
+            }
+            return null; // 未指定 → 探测不到，不进入白屏等待（旧行为）
+          }
+          return null; // 普通滚动调用（window.scrollBy）
         },
         isClosed: () => pl.closed,
         async close() { pl.closed = true; log.closed = true; },
       };
+      if (opts.withWaitForLoadState) {
+        page.waitForLoadState = async (state, o) => {
+          log.waitStates++; pl.waitStates++;
+          if (opts.waitForLoadStateThrows) throw new Error('page.waitForLoadState: Timeout ' + ((o && o.timeout) || 0) + 'ms exceeded.');
+          return null;
+        };
+      }
       pages.push({ page, log: pl });
       return page;
     },
     async close() { stats.contextClosed = true; },
   };
   return { session: { context }, log, stats, pages };
+}
+
+// C273：settleAfterLoad 用的最小假 tab —— evaluate 按序列依次返回探测结果（Error 实例则抛出）
+function fakeProbeTab(seq, opts = {}) {
+  let i = 0;
+  const counts = { probes: 0, waitStates: 0 };
+  const tab = {
+    async evaluate() {
+      const r = seq[Math.min(i, seq.length - 1)];
+      i++; counts.probes++;
+      if (r instanceof Error) throw r;
+      return r;
+    },
+  };
+  if (opts.waitForLoadState) {
+    tab.waitForLoadState = async () => {
+      counts.waitStates++;
+      if (opts.throwOnWait) throw new Error('page.waitForLoadState: Timeout exceeded.');
+      return null;
+    };
+  }
+  return { tab, counts };
 }
 
 function mkProfile(over = {}) {
@@ -324,7 +370,9 @@ function mkDeps({ links, session, timing, increments, marked }) {
     const { session, log, stats, pages } = makeSession({ failUrls: ['a.example/1'] });
     const p = mkProfile({ id: 'p_timeout', autoBrowse: { enabled: true, groups: null, minSeconds: 1, maxSeconds: 1, frequency: 'always' } });
     const r = await ab.execute(p, mkDeps({ links: poolLinks(), session, increments, marked }));
-    ok('execute 超时：3 条都尝试了（goto 3 次）', log.gotos.length === 3, JSON.stringify(log.gotos));
+    const a1Page = pages.find((x) => x.log.gotos.some((u) => u.includes('a.example/1')));
+    ok('execute 超时：失败那条重试 1 次后仍失败才跳过（A1×2 + 其余各 1 次 = goto 4 次）',
+      log.gotos.length === 4 && a1Page && a1Page.log.gotos.length === 2, JSON.stringify(log.gotos));
     ok('execute 超时：失败那条不计数，其余 2 条计数（done=2）', r.done === 2 && increments.length === 2
       && !increments.includes('A1') && increments.includes('B1') && increments.includes('C1'), JSON.stringify({ r, increments }));
     ok('execute 超时：结果里明确 ok=false', r.results.some((x) => x.id === 'A1' && x.ok === false));
@@ -411,6 +459,148 @@ function mkDeps({ links, session, timing, increments, marked }) {
     } catch (e) { rejected = true; }
     ok('maybeStart 在无浏览器 session 时不 reject（返回 skipped）', rejected === false);
     ok('被跳过（无 session）不写 lastRun（避免前端误弹旧的「已完成」）', ab.status('p_ms').lastRun == null);
+  }
+
+  // -------------------------------------------------------------------------
+  // 4. C273：慢网容忍（90s 超时 + 失败重试 + 白屏/未渲染等待）
+  // -------------------------------------------------------------------------
+  console.log('== 4. C273 慢网容忍 ==');
+
+  ok('C273 常量：加载超时放宽到 90s、最多 2 次尝试、重试间隔 4s、白屏复查上限 15s、load 等待上限 20s',
+    ab.PAGE_LOAD_TIMEOUT_MS === 90000 && ab.PAGE_LOAD_MAX_ATTEMPTS === 2 && ab.PAGE_LOAD_RETRY_DELAY_MS === 4000
+    && ab.BLANK_SETTLE_MAX_MS === 15000 && ab.LOAD_SETTLE_TIMEOUT_MS === 20000 && ab.BLANK_POLL_MS === 1500);
+
+  // ---- settleAfterLoad ----
+  {
+    const content = { href: 'https://x.example/', ready: 'complete', textLen: 120 };
+    const blank = { href: 'https://x.example/', ready: 'interactive', textLen: 0 };
+
+    const a = fakeProbeTab([content], { waitForLoadState: true });
+    const t1 = fakeTiming();
+    const r1 = await ab.settleAfterLoad(a.tab, t1);
+    ok('settleAfterLoad：已有正文 → 不额外等待（waitedMs=0, blank=false），且等过 load 状态',
+      r1.waitedMs === 0 && r1.blank === false && a.counts.probes === 1 && a.counts.waitStates === 1, JSON.stringify({ r1, c: a.counts }));
+
+    const b = fakeProbeTab([content], { waitForLoadState: true, throwOnWait: true });
+    let settleThrew = false;
+    let r2 = null;
+    try { r2 = await ab.settleAfterLoad(b.tab, fakeTiming()); } catch (e) { settleThrew = true; }
+    ok('settleAfterLoad：waitForLoadState 超时/抛错被吞掉，不影响流程', settleThrew === false && r2 && r2.blank === false);
+
+    const c = fakeProbeTab([blank, blank, blank, content]);
+    const t3 = fakeTiming();
+    const r3 = await ab.settleAfterLoad(c.tab, t3);
+    ok('settleAfterLoad：白屏 3 次后出现正文 → 等 4.5s 后返回 blank=false（探测 4 次）',
+      r3.waitedMs === 4500 && r3.blank === false && c.counts.probes === 4 && t3.now() === 4500, JSON.stringify({ r3, c: c.counts, now: t3.now() }));
+
+    const d = fakeProbeTab([blank]);
+    const t4 = fakeTiming();
+    const r4 = await ab.settleAfterLoad(d.tab, t4);
+    ok('settleAfterLoad：一直白屏 → 最多等满 15s 就放行（不判失败、不无限等）',
+      r4.waitedMs === 15000 && r4.blank === true && t4.now() === 15000 && d.counts.probes >= 10, JSON.stringify({ r4, now: t4.now(), probes: d.counts.probes }));
+
+    const e = fakeProbeTab([new Error('Target page, context or browser has been closed'), content]);
+    const t5 = fakeTiming();
+    const r5 = await ab.settleAfterLoad(e.tab, t5);
+    ok('settleAfterLoad：探测抛错（页面被关/无法执行）→ 立即返回，不等满 15s',
+      r5.waitedMs === 0 && r5.blank === null && t5.now() === 0, JSON.stringify(r5));
+
+    const f = fakeProbeTab([null]);
+    const r6 = await ab.settleAfterLoad(f.tab, fakeTiming());
+    ok('settleAfterLoad：探测返回 null（假页面）→ 不等、blank=null', r6.waitedMs === 0 && r6.blank === null, JSON.stringify(r6));
+  }
+
+  // ---- loadWithRetry ----
+  {
+    // 首次超时 → 等 4s 重试成功
+    let calls = 0;
+    const t = fakeTiming();
+    const tab = {
+      async goto() {
+        calls++;
+        if (calls === 1) throw new Error('page.goto: Timeout 90000ms exceeded.');
+        return null;
+      },
+      async evaluate() { return { href: 'about:blank', ready: 'loading', textLen: 0 }; },
+    };
+    const r = await ab.loadWithRetry(tab, 'https://slow.example/', t);
+    ok('loadWithRetry：首次超时 → 等 4s 重试成功（attempts=2, loaded=true）',
+      r.loaded === true && r.attempts === 2 && calls === 2 && t.now() === 4000 && r.error === null, JSON.stringify({ r, calls, now: t.now() }));
+
+    // 两次都超时 → 失败，总重试等待 4s
+    let calls2 = 0;
+    const t2 = fakeTiming();
+    const tab2 = {
+      async goto() { calls2++; throw new Error('page.goto: Timeout 90000ms exceeded.'); },
+      async evaluate() { return { href: 'about:blank', ready: 'loading', textLen: 0 }; },
+    };
+    const r2 = await ab.loadWithRetry(tab2, 'https://dead.example/', t2);
+    ok('loadWithRetry：两次都超时 → loaded=false、attempts=2、带 error（由调用方跳过不计数）',
+      r2.loaded === false && r2.attempts === 2 && calls2 === 2 && /Timeout/.test(r2.error || '') && t2.now() === 4000, JSON.stringify({ r2, calls2 }));
+
+    // 超时但页面其实已经有正文 → 不再重试，直接算加载成功
+    let calls3 = 0;
+    const t3 = fakeTiming();
+    const tab3 = {
+      async goto() { calls3++; throw new Error('page.goto: Timeout 90000ms exceeded.'); },
+      async evaluate() { return { href: 'https://slow.example/landed', ready: 'interactive', textLen: 180 }; },
+    };
+    const r3 = await ab.loadWithRetry(tab3, 'https://slow.example/', t3);
+    ok('loadWithRetry：goto 超时但页面已有正文 → 视为加载成功（不重试、不等待）',
+      r3.loaded === true && r3.attempts === 1 && r3.viaContent === true && calls3 === 1 && t3.now() === 0, JSON.stringify({ r3, calls3 }));
+  }
+
+  // ---- execute 集成：慢网重试成功 ----
+  {
+    const increments = [];
+    const { session, pages } = makeSession({ failOnceUrls: ['a.example/1'] });
+    const p = mkProfile({ id: 'p_slow', autoBrowse: { enabled: true, groups: ['A'], minSeconds: 1, maxSeconds: 1, frequency: 'always' } });
+    const r = await ab.execute(p, mkDeps({ links: poolLinks(), session, increments }));
+    const a1Page = pages.find((x) => x.log.gotos.length > 0);
+    ok('execute 慢网重试：首次超时、重试成功 → 该条算已访问并计数（done=1, increments=[A1]）',
+      r.done === 1 && r.total === 1 && increments.join(',') === 'A1' && r.results[0].ok === true, JSON.stringify({ r, increments }));
+    ok('execute 慢网重试：该标签页 goto 2 次（重试 1 次），标签页仍不关闭',
+      a1Page && a1Page.log.gotos.length === 2 && a1Page.log.closed === false, JSON.stringify(a1Page && a1Page.log.gotos));
+  }
+
+  // ---- execute 集成：goto 超时但页面已有正文 → 当成功 ----
+  {
+    const increments = [];
+    const probe = () => ({ href: 'https://webflow.com/landed', ready: 'interactive', textLen: 300 });
+    const { session, pages } = makeSession({ failUrls: ['b.example/1'], probe });
+    const p = mkProfile({ id: 'p_landed', autoBrowse: { enabled: true, groups: ['B'], minSeconds: 1, maxSeconds: 1, frequency: 'always' } });
+    const r = await ab.execute(p, mkDeps({ links: poolLinks(), session, increments }));
+    const bPage = pages.find((x) => x.log.gotos.length > 0);
+    ok('execute 已出内容：goto 超时但页面已有正文 → 不判失败、不重试（goto 1 次），照常停留并计数',
+      r.done === 1 && increments.join(',') === 'B1' && bPage && bPage.log.gotos.length === 1, JSON.stringify({ r, increments, gotos: bPage && bPage.log.gotos }));
+  }
+
+  // ---- execute 集成：白屏多等一会再开始停留 ----
+  {
+    const increments = [];
+    const probe = (n) => ({ href: 'https://c.example/1', ready: n >= 3 ? 'complete' : 'interactive', textLen: n >= 3 ? 80 : 0 });
+    const { session, pages } = makeSession({ probe });
+    const p = mkProfile({ id: 'p_blank', autoBrowse: { enabled: true, groups: ['C'], minSeconds: 1, maxSeconds: 1, frequency: 'always' } });
+    const t = fakeTiming();
+    const r = await ab.execute(p, mkDeps({ links: poolLinks(), session, increments, timing: t }));
+    const cPage = pages.find((x) => x.log.gotos.length > 0);
+    ok('execute 白屏等待：前 2 次探测白屏、第 3 次有正文 → 先等 3s 再停留，最终照常计数',
+      r.done === 1 && increments.join(',') === 'C1' && cPage && cPage.log.probes === 3 && t.now() === 4000,
+      JSON.stringify({ done: r.done, probes: cPage && cPage.log.probes, now: t.now(), increments }));
+  }
+
+  // ---- execute 集成：一直白屏也不判失败、不卡死 ----
+  {
+    const increments = [];
+    const probe = () => ({ href: 'https://a.example/1', ready: 'loading', textLen: 0 });
+    const { session, pages } = makeSession({ probe });
+    const p = mkProfile({ id: 'p_blank_forever', autoBrowse: { enabled: true, groups: ['A'], minSeconds: 1, maxSeconds: 1, frequency: 'always' } });
+    const t = fakeTiming();
+    const r = await ab.execute(p, mkDeps({ links: poolLinks(), session, increments, timing: t }));
+    const aPage = pages.find((x) => x.log.gotos.length > 0);
+    ok('execute 一直白屏：最多等 15s 后仍进入停留并计数（不判失败、不无限等）',
+      r.done === 1 && increments.join(',') === 'A1' && aPage && aPage.log.probes >= 10 && t.now() === 16000,
+      JSON.stringify({ done: r.done, probes: aPage && aPage.log.probes, now: t.now() }));
   }
 
   // -------------------------------------------------------------------------
