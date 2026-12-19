@@ -44,6 +44,7 @@ const ipUsage = require('./ipUsage'); // C238：出口 IP 使用历史（复用�
 const emulationHelper = require('./emulationHelper'); // C243：外部脚本 attach + 时区自设片段
 const deletedProfilesQueue = require('./deletedProfilesQueue'); // C242：待清理 profile 目录队列
 const warmup = require('./warmup'); // C221：启动后自动 Cookie 预热（外部 Python 进程编排）
+const autoBrowse = require('./autoBrowse'); // C271：启动后自动浏览任务链接池（均衡抽取 + 拟人停留）
 
 // C246：给「代理检测」这类**用户主动点击**的动作加兜底超时。
 // 为什么需要：底层探测已有 12s 预算，但 socket 层若出现「已连接但永不回应」的极端情况
@@ -200,6 +201,9 @@ async function buildNewProfile(input, user) {
     },
     lastSessionUrls: eff.lastSessionUrls || [],
     fingerprintOverride: eff.fingerprintOverride || {},
+    // C271：自动浏览任务链接池配置（默认关闭）+「仅首次打开环境时执行」的执行标记
+    autoBrowse: autoBrowse.normalizeConfig(eff.autoBrowse),
+    hasExecuted: false,
     templateId: eff.templateId || null,
     // CAP-A1：创建时对模板的显式覆盖键清单（模板自检的漂移豁免依据——
     // 之后任何绕过模板流程的 override 改动都会被 template check 判为漂移）
@@ -473,6 +477,11 @@ router.put('/profiles/:id', async (req, res) => {
     const p = db.getProfile(req.params.id);
     if (!p) return res.status(404).json({ error: 'not found' });
     if (!guardProfile(res, req.identityUser, p, 'profile:manage')) return;
+  // C271：自动浏览设置校验（停留时间上限不得小于下限等）—— 非法直接 400，不落库
+  if (req.body.autoBrowse !== undefined) {
+    const abErrs = autoBrowse.validateConfig(req.body.autoBrowse);
+    if (abErrs.length) return res.status(400).json({ ok: false, error: abErrs.join('；') });
+  }
   if (req.body.regenerateSeed) {
     p.seed = 'p_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 9);
   }
@@ -500,6 +509,9 @@ router.put('/profiles/:id', async (req, res) => {
     // C223：单环境是否「启动后自动养 Cookie」（缺省=开；只有显式 false 才关）。
     autoWarmup: req.body.autoWarmup === undefined ? p.autoWarmup : req.body.autoWarmup !== false,
     fingerprintOverride: req.body.fingerprintOverride ?? p.fingerprintOverride,
+    // C271：自动浏览设置 + 「仅首次」执行标记（hasExecuted 可由前端显式重置）
+    autoBrowse: req.body.autoBrowse !== undefined ? autoBrowse.normalizeConfig(req.body.autoBrowse) : (p.autoBrowse || autoBrowse.normalizeConfig(null)),
+    hasExecuted: req.body.hasExecuted !== undefined ? !!req.body.hasExecuted : p.hasExecuted,
   });
   const mergedOverride = { os: p.os, browser: p.browser, ...p.fingerprintOverride };
   const geoState = await resolveIpGeoDetailed(mergedOverride, resolveProxy(p, db.getProxies()));
@@ -1141,6 +1153,9 @@ browserRouter.post('/browser/:id/launch', async (req, res) => {
       // 也可能是全局关，两者排障方向完全不同。
       warmupAutoEnabled: autoState.auto,
     });
+    // C271：启动成功后异步执行「自动浏览任务链接池」（fire-and-forget，绝不拖住启动响应）。
+    // autoBrowse.maybeStart 内部已吞掉全部异常，不影响启动结果、也不会产生未捕获异常。
+    autoBrowse.maybeStart(p).catch((e) => console.warn('[auto-browse] 启动失败（已忽略）:', e && e.message));
     res.json({ ok: true, running: true, proxySwitched, envHealth, launchSummary, cdp, warmup: warmupState, warmupAuto: autoState.auto, ipUsage: ipUsageInfo });
   } catch (e) {
     res.status(500).json({ ok: false, error: String(e.message || e).slice(0, 300) });
@@ -1664,6 +1679,131 @@ settingsRouter.post('/backup/restore', (req, res) => {
   }
 });
 
+// ---------------- Auto-browse link pool (C271) ----------------
+// 任务链接池：按分组（A/B/C…，可扩展任意分组名）管理目标 URL，供启动环境后的「自动浏览」均衡抽取。
+const autoBrowseRouter = express.Router();
+
+function autoBrowseRequireManage(req, res) {
+  const u = req.identityUser;
+  try {
+    identity.assertCan(u && u.id, u && u.currentWorkspaceId, 'profile:manage');
+    return true;
+  } catch (e) {
+    res.status(e.status || 403).json({ ok: false, error: e.status === 401 ? 'UNAUTHORIZED' : String(e.message || e) });
+    return false;
+  }
+}
+
+// 列表（可选 ?group=A 过滤）+ 分组汇总
+autoBrowseRouter.get('/auto-browse/links', (req, res) => {
+  const group = String(req.query.group || '').trim();
+  const all = db.getAutoBrowseLinks();
+  const links = group ? all.filter((x) => x.taskGroup === group) : all;
+  res.json({ links, groups: autoBrowse.summarizeGroups(all) });
+});
+
+autoBrowseRouter.get('/auto-browse/groups', (req, res) => {
+  res.json({ groups: autoBrowse.summarizeGroups(db.getAutoBrowseLinks()) });
+});
+
+// 批量导入：body { group, urls: string[] | string }（多行文本）—— 自动过滤空行、校验 http/https、同组去重
+autoBrowseRouter.post('/auto-browse/links/import', (req, res) => {
+  if (!autoBrowseRequireManage(req, res)) return;
+  const body = req.body || {};
+  const group = String(body.group == null ? '' : body.group).trim().slice(0, 60);
+  if (!group) return res.status(400).json({ ok: false, error: '任务分组 group 必填（如 A/B/C）' });
+  const rawInput = body.urls !== undefined ? body.urls : body.text;
+  const { urls, errors } = autoBrowse.parseImportUrls(rawInput);
+  if (!urls.length) {
+    return res.status(400).json({
+      ok: false,
+      error: errors.length ? ('没有有效 URL（仅接受 http:// 或 https://）：' + errors.slice(0, 3).join(', ')) : '没有可导入的 URL',
+    });
+  }
+  const all = db.getAutoBrowseLinks();
+  const existing = new Set(all.filter((x) => x.taskGroup === group).map((x) => x.url));
+  const added = [];
+  const duplicates = [];
+  for (const url of urls) {
+    if (existing.has(url)) { duplicates.push(url); continue; }
+    existing.add(url);
+    const item = autoBrowse.newLink(group, url);
+    all.push(item);
+    added.push(item);
+  }
+  if (added.length) db.saveAutoBrowseLinks(all);
+  auditReq(req, 'auto_browse.import', 'auto_browse_link', null, { group, added: added.length, skipped: duplicates.length, invalid: errors.length });
+  res.json({ ok: true, added: added.length, skipped: duplicates.length, invalid: errors.length, errors, links: added, duplicates });
+});
+
+// 单条更新：启停开关 / URL / 分组
+autoBrowseRouter.patch('/auto-browse/links/:id', (req, res) => {
+  if (!autoBrowseRequireManage(req, res)) return;
+  const body = req.body || {};
+  const cur = db.getAutoBrowseLink(req.params.id);
+  if (!cur) return res.status(404).json({ ok: false, error: 'not found' });
+  const patch = {};
+  if (body.enabled !== undefined) patch.enabled = body.enabled === true;
+  if (body.url !== undefined) {
+    if (!autoBrowse.isHttpUrl(body.url)) {
+      return res.status(400).json({ ok: false, error: 'url 必须是以 http:// 或 https:// 开头的有效地址' });
+    }
+    patch.url = String(body.url).trim();
+  }
+  if (body.taskGroup !== undefined) {
+    const g = String(body.taskGroup).trim().slice(0, 60);
+    if (!g) return res.status(400).json({ ok: false, error: 'taskGroup 不能为空' });
+    patch.taskGroup = g;
+  }
+  if (!Object.keys(patch).length) return res.status(400).json({ ok: false, error: '没有可更新的字段' });
+  if (patch.url !== undefined || patch.taskGroup !== undefined) {
+    const g = patch.taskGroup !== undefined ? patch.taskGroup : cur.taskGroup;
+    const u = patch.url !== undefined ? patch.url : cur.url;
+    const dup = db.getAutoBrowseLinks().some((x) => x.id !== cur.id && x.taskGroup === g && x.url === u);
+    if (dup) return res.status(409).json({ ok: false, error: '该分组下已存在相同 URL' });
+  }
+  const updated = db.updateAutoBrowseLink(req.params.id, patch);
+  res.json({ ok: true, link: updated });
+});
+
+autoBrowseRouter.delete('/auto-browse/links/:id', (req, res) => {
+  if (!autoBrowseRequireManage(req, res)) return;
+  const n = db.deleteAutoBrowseLink(req.params.id);
+  if (!n) return res.status(404).json({ ok: false, error: 'not found' });
+  res.json({ ok: true });
+});
+
+// 批量删除：{ ids: [...] } 或 { group: 'A' }（按组清空）
+autoBrowseRouter.post('/auto-browse/links/bulk-delete', (req, res) => {
+  if (!autoBrowseRequireManage(req, res)) return;
+  const body = req.body || {};
+  const all = db.getAutoBrowseLinks();
+  let targets = [];
+  if (Array.isArray(body.ids) && body.ids.length) {
+    const set = new Set(body.ids.map(String));
+    targets = all.filter((x) => set.has(x.id)).map((x) => x.id);
+  } else if (body.group) {
+    targets = all.filter((x) => x.taskGroup === String(body.group)).map((x) => x.id);
+  } else {
+    return res.status(400).json({ ok: false, error: '需要 ids 或 group' });
+  }
+  const removed = db.deleteAutoBrowseLinks(targets);
+  res.json({ ok: true, removed });
+});
+
+// 一键重置计数：{ ids?, group? }（都不传 = 全部）
+autoBrowseRouter.post('/auto-browse/reset-counts', (req, res) => {
+  if (!autoBrowseRequireManage(req, res)) return;
+  const body = req.body || {};
+  const changed = db.resetAutoBrowseCounts({ ids: body.ids, group: body.group });
+  res.json({ ok: true, changed });
+});
+
+// 自动浏览执行状态（本进程内存态）
+autoBrowseRouter.get('/auto-browse/status/:profileId', (req, res) => {
+  res.json(autoBrowse.status(req.params.profileId));
+});
+
 // ---------------- Tasks (工作流) ----------------
 // CAP-O2：workflow task 升级为 workspace-scoped 资源（task:manage = ADMIN/OWNER）
 const taskRouter = express.Router();
@@ -1819,7 +1959,7 @@ cookieRouter.post('/cookies/:id/import', async (req, res) => {
 // CAP-O1：身份路由（register/login 公开；me/workspaces 自管权限）挂机器级边界之前；
 //          identityResolver 先解析 req.identityUser，requireAuth 对已解析身份放行。
 app.use('/api/auth', identity.router);
-app.use('/api', identity.identityResolver, requireAuth, identity.enforceApiKeyWriteGuard, router, templateRouter, proxyRouter, browserRouter, vaultRouter, storageRouter, settingsRouter, taskRouter, automationRouter, cookieRouter);
+app.use('/api', identity.identityResolver, requireAuth, identity.enforceApiKeyWriteGuard, router, templateRouter, proxyRouter, browserRouter, vaultRouter, storageRouter, settingsRouter, autoBrowseRouter, taskRouter, automationRouter, cookieRouter);
 
 // AI Browser Operator（Phase 1.1 基础设施）
 app.use('/api/ai', identity.identityResolver, requireAuth, identity.enforceApiKeyWriteGuard, require('./agent'));

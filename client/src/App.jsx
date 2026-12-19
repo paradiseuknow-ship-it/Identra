@@ -10,6 +10,7 @@ import BrowserViewer from './components/BrowserViewer';
 import AiPanel from './components/AiPanel';
 import ObservabilityPanel from './components/ObservabilityPanel';
 import TemplatesPanel from './components/TemplatesPanel';
+import LinkPoolPanel from './components/LinkPoolPanel';
 import SettingsPanel from './components/SettingsPanel';
 import SchedulesPanel from './components/SchedulesPanel';
 import ExecutionPanel from './components/ExecutionPanel';
@@ -77,6 +78,7 @@ const NAV = [
       ['ai', 'AI Operator', <IconAI />],
       ['schedules', 'Schedules', <IconClock />],
       ['templates', 'Templates', <IconLayers />],
+      ['linkpool', 'Link Pools', <IconGlobe />],
     ],
   },
   {
@@ -102,6 +104,7 @@ const TITLES = {
   ai: ['AI Operator', '给 AI 一个目标，它来执行'],
   schedules: ['Schedules', '定时自动执行'],
   templates: ['Templates', '指纹模板库'],
+  linkpool: ['Link Pools', '自动浏览任务链接池（按分组均衡抽取）'],
   observability: ['Activity', '执行轨迹与事件流'],
   intelligence: ['Memory', '站点画像与经验记忆'],
   proxies: ['Proxies', '代理资源接入'],
@@ -655,6 +658,7 @@ export default function App() {
                 />
               )}
               {tab === 'templates' && <TemplatesPanel notify={notify} requestConfirm={requestConfirm} />}
+              {tab === 'linkpool' && <LinkPoolPanel notify={notify} requestConfirm={requestConfirm} />}
               {tab === 'proxies' && <ProxyPanel proxies={proxies} onChange={loadProxies} notify={notify} requestConfirm={requestConfirm} />}
               {tab === 'tasks' && <TaskPanel profiles={profiles} notify={notify} onLog={setRunLog} requestConfirm={requestConfirm} />}
               {tab === 'ai' && (

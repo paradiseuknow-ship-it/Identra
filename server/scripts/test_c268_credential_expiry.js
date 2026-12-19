@@ -133,7 +133,9 @@ const FACTS = [
     ok('D1b 提示一开头就是「已到期」和到期时刻（界面只留前 200 字）', !!e1 && /^代理凭据已到期（到期时间 \d\d:\d\d/.test(e1.message)
       && !/可能只是临时|稍等后重试|稍后重试即可/.test(e1.message), e1 && e1.message.slice(0, 80));
     let e2 = null;
-    try { await checker.getEgressIp({ type: 'socks5', server, username: user(Math.floor(at(9, 0) / 1000)), password: 'pw' }, { budgetMs: 6000 }); } catch (e) { e2 = e; }
+    // 「未到期」的凭据必须相对真实当前时刻构造：写死 2026-12-12 09:00 在次日就会过期（2026-12-20 复跑踩到）。
+    const notYetExpiredUser = user(Math.floor((Date.now() + 24 * 3600 * 1000) / 1000));
+    try { await checker.getEgressIp({ type: 'socks5', server, username: notYetExpiredUser, password: 'pw' }, { budgetMs: 6000 }); } catch (e) { e2 = e; }
     ok('D1c 未到期的凭据被拒 ⇒ 仍是「可能临时中断」（C267）', !!e2 && e2.conclusion === 'credentials_rejected' && e2.credExpired === false
       && /临时中断/.test(e2.message), e2 && e2.message.slice(0, 60));
     let e3 = null;

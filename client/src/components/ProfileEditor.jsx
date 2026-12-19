@@ -86,11 +86,17 @@ export default function ProfileEditor({ profile, proxies, onClose, onSaved, noti
   const [regenerating, setRegenerating] = useState(false);
   const [fpError, setFpError] = useState(null);
   const [templates, setTemplates] = useState([]); // C13：新建时的可选模板基线
+  const [linkGroups, setLinkGroups] = useState([]); // C271：任务链接池的活跃分组（自动浏览设置用）
 
   useEffect(() => {
     if (isNew) api.listTemplates().then(setTemplates).catch(() => {});
     else api.getVault(profile.id).then(setVaultSummary).catch(() => {}); // C98：掩码摘要回显
   }, [isNew]);
+
+  // C271：读取链接池活跃分组，供「自动浏览设置」的多选框使用（默认全选）
+  useEffect(() => {
+    api.listAutoBrowseGroups().then((d) => setLinkGroups(Array.isArray(d.groups) ? d.groups : [])).catch(() => {});
+  }, []);
 
   const sectionRefs = {
     basic: useRef(null),
@@ -166,6 +172,7 @@ export default function ProfileEditor({ profile, proxies, onClose, onSaved, noti
   const setOv = (k, v) => setForm((f) => ({ ...f, fingerprintOverride: { ...f.fingerprintOverride, [k]: v } }));
   const setNested = (prefix, k, v) => setForm((f) => ({ ...f, [prefix]: { ...f[prefix], [k]: v } }));
   const setBehavior = (k, v) => setForm((f) => ({ ...f, launchBehavior: { ...(f.launchBehavior || {}), [k]: v } }));
+  const setAutoBrowse = (k, v) => setForm((f) => ({ ...f, autoBrowse: { ...(f.autoBrowse || {}), [k]: v } })); // C271
 
   const scrollTo = (key) => {
     setActiveTab(key);
@@ -212,6 +219,18 @@ export default function ProfileEditor({ profile, proxies, onClose, onSaved, noti
     setBusy(true);
     setSaveError('');
     try {
+      // C271：自动浏览参数即时校验（后端同口径，非法会 400）
+      const abCfg = form.autoBrowse;
+      if (abCfg && (Number(abCfg.minSeconds) < 1 || Number(abCfg.maxSeconds) < 1)) {
+        setSaveError('自动浏览：单页停留时间必须 ≥ 1 秒');
+        setBusy(false);
+        return;
+      }
+      if (abCfg && Number(abCfg.maxSeconds) < Number(abCfg.minSeconds)) {
+        setSaveError('自动浏览：单页停留时间上限不能小于下限');
+        setBusy(false);
+        return;
+      }
       const payload = buildPayload(form);
       let saved;
       if (isNew) saved = await api.createProfile(payload);
@@ -268,7 +287,7 @@ export default function ProfileEditor({ profile, proxies, onClose, onSaved, noti
           <div ref={mainRef} className="flex-1 overflow-y-auto p-5 space-y-6">
             <div data-tab="basic" ref={sectionRefs.basic}><BasicTab form={form} setField={setField} setOv={setOv} isNew={isNew} templates={templates} /></div>
             <div data-tab="proxy" ref={sectionRefs.proxy}><ProxyTab form={form} setField={setField} proxies={proxies} profileId={profile?.id || null} /></div>
-            <div data-tab="account" ref={sectionRefs.account}><AccountTab form={form} setField={setField} setBehavior={setBehavior} vault={vault} setVault={setVault} vaultSummary={vaultSummary} /></div>
+            <div data-tab="account" ref={sectionRefs.account}><AccountTab form={form} setField={setField} setBehavior={setBehavior} vault={vault} setVault={setVault} vaultSummary={vaultSummary} linkGroups={linkGroups} setAutoBrowse={setAutoBrowse} /></div>
             <div data-tab="fingerprint" ref={sectionRefs.fingerprint}><FingerprintTab form={form} setField={setField} setOv={setOv} setNested={setNested} fp={fp} refreshPreview={refreshPreview} /></div>
             <div data-tab="advanced" ref={sectionRefs.advanced}><AdvancedTab form={form} setField={setField} setOv={setOv} /></div>
 
@@ -584,7 +603,7 @@ function ProxyTab({ form, setField, proxies, profileId }) {
   );
 }
 
-function AccountTab({ form, setField, setBehavior, vault, setVault, vaultSummary }) {
+function AccountTab({ form, setField, setBehavior, vault, setVault, vaultSummary, linkGroups, setAutoBrowse }) {
   const saved = vaultSummary && !vaultSummary.locked;
   const hasAnySaved = saved && (vaultSummary.hasEmail || vaultSummary.hasPassword || (vaultSummary.card && vaultSummary.card.numberMasked));
   return (
@@ -682,6 +701,112 @@ function AccountTab({ form, setField, setBehavior, vault, setVault, vaultSummary
           )}
           <div className="text-xs text-slate-500">
             「仅清理缓存」只删 HTTP / Code Cache，保留 LocalStorage、IndexedDB、Service Worker 与 Cookies，登录态不丢；「彻底重置」连站点状态一起清（Cookies 默认保留，除非勾选清除）。
+          </div>
+        </div>
+      </Section>
+
+      {/* C271：自动浏览设置 —— 启动环境后从每个选中的任务分组各抽 1 条链接访问 */}
+      <Section title="自动浏览设置">
+        <div className="space-y-3">
+          <Toggle
+            label="启用自动浏览（启动环境后自动访问任务链接池）"
+            checked={form.autoBrowse?.enabled === true}
+            onChange={(v) => setAutoBrowse('enabled', v)}
+          />
+          <div className="text-xs text-slate-500 leading-relaxed">
+            启用后：每次启动环境，从下面选中的每个任务分组各抽 1 条链接（组内访问次数最少者优先，自动均衡），
+            随机顺序在同一个标签页依次访问，单页停留随机时长并周期性平滑滚动，访问完成后累计次数自动 +1。
+            链接与分组在导航「Link Pools」页维护。
+          </div>
+
+          <div>
+            <div className="text-xs text-slate-400 mb-1">指定参与的任务分组（默认全选当前所有活跃分组）</div>
+            {(!linkGroups || linkGroups.length === 0) ? (
+              <div className="text-xs text-amber-400">链接池里还没有任何分组 —— 请先到「Link Pools」页添加链接。</div>
+            ) : (
+              <>
+                <div className="flex flex-wrap gap-x-4 gap-y-1.5">
+                  {linkGroups.map((g) => {
+                    const isAllDefault = form.autoBrowse?.groups === null || form.autoBrowse?.groups === undefined;
+                    const arr = Array.isArray(form.autoBrowse?.groups) ? form.autoBrowse.groups : linkGroups.map((x) => x.name);
+                    const checked = isAllDefault ? true : arr.includes(g.name);
+                    return (
+                      <label key={g.name} className="flex items-center gap-1.5 text-sm text-slate-300 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          className="accent-sky-500"
+                          checked={checked}
+                          onChange={(e) => {
+                            const cur = isAllDefault ? linkGroups.map((x) => x.name) : arr.slice();
+                            const next = e.target.checked
+                              ? (cur.includes(g.name) ? cur : [...cur, g.name])
+                              : cur.filter((x) => x !== g.name);
+                            setAutoBrowse('groups', next);
+                          }}
+                        />
+                        <span>{g.name}</span>
+                        <span className="text-[11px] text-slate-500">({g.enabled}/{g.total} 启用)</span>
+                      </label>
+                    );
+                  })}
+                  <button
+                    type="button"
+                    onClick={() => setAutoBrowse('groups', null)}
+                    className="text-[11px] px-1.5 py-0.5 rounded bg-edge hover:bg-slate-700 text-slate-400"
+                  >恢复全选</button>
+                </div>
+                {Array.isArray(form.autoBrowse?.groups) && form.autoBrowse.groups.length === 0 && (
+                  <div className="text-xs text-amber-400 mt-1">未选中任何分组 —— 自动浏览不会执行。</div>
+                )}
+              </>
+            )}
+          </div>
+
+          <div className="flex items-center gap-3 flex-wrap">
+            <span className="text-sm text-slate-300">单页停留时间</span>
+            <input
+              type="number"
+              min={1}
+              className="inp w-20"
+              value={form.autoBrowse?.minSeconds ?? 30}
+              onChange={(e) => setAutoBrowse('minSeconds', Math.max(1, parseInt(e.target.value, 10) || 1))}
+            />
+            <span className="text-slate-500">~</span>
+            <input
+              type="number"
+              min={1}
+              className="inp w-20"
+              value={form.autoBrowse?.maxSeconds ?? 60}
+              onChange={(e) => setAutoBrowse('maxSeconds', Math.max(1, parseInt(e.target.value, 10) || 1))}
+            />
+            <span className="text-sm text-slate-400">秒（默认 30 ~ 60）</span>
+            {Number(form.autoBrowse?.maxSeconds) < Number(form.autoBrowse?.minSeconds) && (
+              <span className="text-xs text-amber-400">最大值必须 ≥ 最小值</span>
+            )}
+          </div>
+
+          <div className="flex items-center gap-4 flex-wrap">
+            <span className="text-sm text-slate-300">执行频率</span>
+            <label className="flex items-center gap-1.5 text-sm text-slate-300 cursor-pointer">
+              <input
+                type="radio"
+                name="autoBrowseFreq"
+                className="accent-sky-500"
+                checked={(form.autoBrowse?.frequency || 'always') === 'always'}
+                onChange={() => setAutoBrowse('frequency', 'always')}
+              />
+              <span>每次打开环境都执行</span>
+            </label>
+            <label className="flex items-center gap-1.5 text-sm text-slate-300 cursor-pointer">
+              <input
+                type="radio"
+                name="autoBrowseFreq"
+                className="accent-sky-500"
+                checked={form.autoBrowse?.frequency === 'firstOnly'}
+                onChange={() => setAutoBrowse('frequency', 'firstOnly')}
+              />
+              <span>仅首次打开环境时执行</span>
+            </label>
           </div>
         </div>
       </Section>
@@ -918,6 +1043,8 @@ function emptyProfile() {
     startupUrls: '', cookieImport: '', launchArgs: '',
     // C223：单环境是否「启动后自动养 Cookie」；全局开关在「系统设置 → Cookie 养成」里。
     autoWarmup: true,
+    // C271：自动浏览设置（默认关闭；groups: null 表示「默认全选当前所有活跃分组」）
+    autoBrowse: { enabled: false, groups: null, minSeconds: 30, maxSeconds: 60, frequency: 'always' },
     launchBehavior: {
       restoreLastSession: false,
       blockVideo: false,
@@ -965,6 +1092,21 @@ function normalizeProfile(profile) {
     cookieImport: profile.cookieImport || '',
     // C223：缺省视为开（与后端 p.autoWarmup !== false 的语义一致，避免「没存过 = 关」的误判）
     autoWarmup: profile.autoWarmup !== false,
+    // C271：自动浏览设置 —— groups 为 null 表示「默认全选」；数组（含空数组）表示明确选择
+    autoBrowse: (() => {
+      const ab = (profile && profile.autoBrowse) || {};
+      const num = (v, d) => { const n = Number(v); return Number.isFinite(n) && n >= 1 ? Math.round(n) : d; };
+      const groups = Array.isArray(ab.groups) ? ab.groups.filter((g) => typeof g === 'string') : null;
+      const minSeconds = num(ab.minSeconds, 30);
+      const maxSeconds = Math.max(minSeconds, num(ab.maxSeconds, 60));
+      return {
+        enabled: ab.enabled === true,
+        groups,
+        minSeconds,
+        maxSeconds,
+        frequency: ab.frequency === 'firstOnly' ? 'firstOnly' : 'always',
+      };
+    })(),
     launchArgs: Array.isArray(profile.launchArgs) ? profile.launchArgs.join('\n') : (profile.launchArgs || ''),
     launchBehavior: {
       restoreLastSession: false,
@@ -1017,6 +1159,14 @@ function buildPayload(form) {
     startupUrls: parseLines(form.startupUrls),
     // C223：单环境「启动后自动养 Cookie」（后端缺省开，只有显式 false 才关）
     autoWarmup: form.autoWarmup !== false,
+    // C271：自动浏览设置（groups: null → 后端按「全部活跃分组」处理）
+    autoBrowse: {
+      enabled: form.autoBrowse?.enabled === true,
+      groups: Array.isArray(form.autoBrowse?.groups) ? form.autoBrowse.groups : null,
+      minSeconds: Math.max(1, Number(form.autoBrowse?.minSeconds) || 30),
+      maxSeconds: Math.max(1, Number(form.autoBrowse?.maxSeconds) || 60),
+      frequency: form.autoBrowse?.frequency === 'firstOnly' ? 'firstOnly' : 'always',
+    },
     launchArgs: parseLines(form.launchArgs),
     launchBehavior: form.launchBehavior || {
       restoreLastSession: false,

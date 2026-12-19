@@ -80,6 +80,16 @@ export const api = {
   duplicateProfile: (id) => req('POST', '/profiles/' + id + '/duplicate'),
   previewFp: (b) => req('POST', '/profiles/preview-fp', b),
 
+  // C271：自动浏览任务链接池
+  listAutoBrowseLinks: (group) => req('GET', '/auto-browse/links' + (group ? '?group=' + encodeURIComponent(group) : '')),
+  listAutoBrowseGroups: () => req('GET', '/auto-browse/groups'),
+  importAutoBrowseLinks: (b) => req('POST', '/auto-browse/links/import', b),
+  updateAutoBrowseLink: (id, b) => req('PATCH', '/auto-browse/links/' + id, b),
+  deleteAutoBrowseLink: (id) => req('DELETE', '/auto-browse/links/' + id),
+  bulkDeleteAutoBrowseLinks: (b) => req('POST', '/auto-browse/links/bulk-delete', b),
+  resetAutoBrowseCounts: (b) => req('POST', '/auto-browse/reset-counts', b || {}),
+  autoBrowseStatus: (profileId) => req('GET', '/auto-browse/status/' + profileId),
+
   // proxies
   listProxies: () => req('GET', '/proxies'),
   createProxy: (b) => req('POST', '/proxies', b),

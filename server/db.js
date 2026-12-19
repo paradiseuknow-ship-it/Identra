@@ -17,6 +17,8 @@ const DATA_DIR = dataRoot();
 const PROFILES_FILE = path.join(DATA_DIR, 'profiles.json');
 const PROXIES_FILE = path.join(DATA_DIR, 'proxies.json');
 const TASKS_FILE = path.join(DATA_DIR, 'tasks.json');
+// C271：自动浏览任务链接池（每项 { id, taskGroup, url, visitCount, lastVisitedAt, enabled }）
+const AUTO_BROWSE_LINKS_FILE = path.join(DATA_DIR, 'auto_browse_links.json');
 
 // 解密单个 proxy（passwordEnc → password；兼容旧明文 password 字段）
 function _decryptProxy(p) {
@@ -170,8 +172,92 @@ function deleteTask(id) {
   return list;
 }
 
+// ---- Auto-browse link pool (C271) ----
+// 集合文件 auto_browse_links.json，每项 { id, taskGroup, url, visitCount, lastVisitedAt, enabled }。
+// 读改写全部走同一个同步临界区（readJson → 修改 → writeJson 的 sync fs），Node 单线程下
+// 不会被别的请求插进来，因此 incrementAutoBrowseVisit 等价于 SQL 的 visitCount = visitCount + 1。
+function getAutoBrowseLinks() {
+  const list = readJson(AUTO_BROWSE_LINKS_FILE, []);
+  return Array.isArray(list) ? list : [];
+}
+
+function saveAutoBrowseLinks(list) {
+  writeJson(AUTO_BROWSE_LINKS_FILE, Array.isArray(list) ? list : []);
+  return list;
+}
+
+function getAutoBrowseLink(id) {
+  return getAutoBrowseLinks().find((x) => x.id === id) || null;
+}
+
+function upsertAutoBrowseLink(link) {
+  const list = getAutoBrowseLinks();
+  const idx = list.findIndex((x) => x.id === link.id);
+  if (idx >= 0) list[idx] = link;
+  else list.push(link);
+  saveAutoBrowseLinks(list);
+  return link;
+}
+
+function updateAutoBrowseLink(id, patch) {
+  const list = getAutoBrowseLinks();
+  const it = list.find((x) => x.id === id);
+  if (!it) return null;
+  Object.assign(it, patch);
+  saveAutoBrowseLinks(list);
+  return it;
+}
+
+function deleteAutoBrowseLink(id) {
+  const list = getAutoBrowseLinks();
+  const next = list.filter((x) => x.id !== id);
+  if (next.length !== list.length) saveAutoBrowseLinks(next);
+  return list.length - next.length;
+}
+
+function deleteAutoBrowseLinks(ids) {
+  const set = new Set((Array.isArray(ids) ? ids : []).map(String));
+  const list = getAutoBrowseLinks();
+  const next = list.filter((x) => !set.has(x.id));
+  if (next.length !== list.length) saveAutoBrowseLinks(next);
+  return list.length - next.length;
+}
+
+// 原子 +1：全同步 read-modify-write（不可被并行请求打断）+ tmp+rename 原子写。
+// 多环境同时启动、各自停留在自己页面时，每次完成只会在此同步函数里一次性加一，不会互相覆盖。
+function incrementAutoBrowseVisit(id) {
+  const list = getAutoBrowseLinks();
+  const it = list.find((x) => x.id === id);
+  if (!it) return null;
+  it.visitCount = (Number(it.visitCount) || 0) + 1;
+  it.lastVisitedAt = new Date().toISOString();
+  saveAutoBrowseLinks(list);
+  return it;
+}
+
+// 重置访问计数（可按 ids 或 taskGroup 过滤；都不传 = 全部）
+function resetAutoBrowseCounts({ ids, group } = {}) {
+  const set = Array.isArray(ids) && ids.length ? new Set(ids.map(String)) : null;
+  const g = group ? String(group) : null;
+  const list = getAutoBrowseLinks();
+  let changed = 0;
+  for (const it of list) {
+    if (set && !set.has(it.id)) continue;
+    if (g && it.taskGroup !== g) continue;
+    it.visitCount = 0;
+    it.lastVisitedAt = null;
+    changed++;
+  }
+  if (changed) saveAutoBrowseLinks(list);
+  return changed;
+}
+
 module.exports = {
   getProfiles, saveProfiles, getProfile, upsertProfile, deleteProfile, deleteProfiles,
   getProxies, saveProxies, getProxiesPublic,
   getTasks, saveTasks, getTask, upsertTask, deleteTask,
+  // C271
+  getAutoBrowseLinks, saveAutoBrowseLinks, getAutoBrowseLink, upsertAutoBrowseLink,
+  updateAutoBrowseLink, deleteAutoBrowseLink, deleteAutoBrowseLinks,
+  incrementAutoBrowseVisit, resetAutoBrowseCounts,
 };
