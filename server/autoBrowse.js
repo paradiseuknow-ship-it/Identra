@@ -9,8 +9,9 @@
 //   全程绝不关闭浏览器窗口；用户手动关闭浏览器时不崩溃、静默退出。
 //
 // 设计边界：
-//   · 浏览器连接直接用 browserManager 的现有 session（Playwright launchPersistentContext 的 context），
-//     只 newPage() 一个辅助标签页、结束后只关这个标签页 —— 不 close 浏览器（保持窗口开着给用户继续用）。
+//   · 浏览器连接直接用 browserManager 的现有 session（Playwright launchPersistentContext 的 context）。
+//     每条链接 context.newPage() 开一个独立标签页：访问完不关闭，下一个网址另开新标签页（2026-12-20 用户要求），
+//     整轮结束后这些标签页保持打开（留给用户查看），本模块只清运行态、绝不 close context/浏览器。
 //     （Playwright 下不存在「断开自动化连接」这一步：连接生命期属于 browserManager，未调用 close 即未关闭窗口。）
 //   · 本模块把所有可变依赖做成可注入（getLinks/getSession/incrementVisit/markExecuted/timing），
 //     生产默认走 db + browserManager；守护测试注入假 page 即可离线跑完整流程（不需要真 Chromium）。
@@ -211,6 +212,8 @@ function newLink(group, url, now) {
 // 执行器
 // ---------------------------------------------------------------------------
 const running = new Map(); // profileId -> state
+const lastRuns = new Map(); // profileId -> 最近一次跑完的摘要（前端轮询它来弹「已完成」）
+let runSeq = 0;
 
 function getBrowserSession(profileId) {
   try {
@@ -294,6 +297,7 @@ async function execute(profile, deps) {
 
   const state = {
     profileId: id,
+    runId: 'ab_' + (++runSeq) + '_' + Date.now().toString(36),
     startedAt: Date.now(),
     total: ordered.length,
     done: 0,
@@ -304,18 +308,28 @@ async function execute(profile, deps) {
   };
   running.set(id, state);
 
-  let tab = null;
   let completedAll = false;
   try {
-    tab = await session.context.newPage();
     let interrupted = false;
     for (const link of ordered) {
       state.current = link.url;
+      // 用户要求（2026-12-20）：每个网址单独开一个新标签页，访问完不关闭（留给用户看）；
+      // 下一个网址再开新标签页。整轮结束后这些标签页保持打开，只清运行态。
+      state.phase = 'opening';
+      let tab = null;
+      try {
+        tab = await session.context.newPage();
+      } catch (e) {
+        // 浏览器/窗口已被关掉：无法再开新标签页 ⇒ 静默停止后续
+        state.error = state.error || shortErr(e);
+        interrupted = true;
+        break;
+      }
       state.phase = 'loading';
       try {
         await tab.goto(link.url, { timeout: PAGE_LOAD_TIMEOUT_MS, waitUntil: 'domcontentloaded' });
       } catch (e) {
-        // 单页 30s 超时或报错：跳过并继续下一个（不计入 visitCount）
+        // 单页 30s 超时或报错：跳过并继续下一个（不计入 visitCount）；已开的标签页保持打开不关闭
         state.results.push({ id: link.id, taskGroup: link.taskGroup, url: link.url, ok: false, error: shortErr(e) });
         continue;
       }
@@ -332,6 +346,7 @@ async function execute(profile, deps) {
       try { D.incrementVisit(link.id); } catch (e) { /* 计数失败不中断后续访问 */ }
       state.done += 1;
       state.results.push({ id: link.id, taskGroup: link.taskGroup, url: link.url, ok: true });
+      // 注意：此处不关闭 tab —— 标签页保留；下一条链接在下一轮循环里 newPage()。
     }
     completedAll = !interrupted;
   } catch (e) {
@@ -339,10 +354,19 @@ async function execute(profile, deps) {
     state.error = shortErr(e);
   } finally {
     state.phase = 'idle';
-    try {
-      if (tab && !(typeof tab.isClosed === 'function' && tab.isClosed())) await tab.close();
-    } catch (e) { /* 页面可能已随窗口关闭 */ }
     running.delete(id);
+    // 记录最近一次结束摘要：前端轮询 status 时据此弹「自动浏览已完成」提示（含 completedAll 区分中断）。
+    lastRuns.set(id, {
+      profileId: id,
+      runId: state.runId,
+      startedAt: state.startedAt,
+      finishedAt: Date.now(),
+      total: state.total,
+      done: state.done,
+      failed: state.results.filter((r) => !r.ok).length,
+      completedAll,
+      error: state.error || null,
+    });
   }
 
   // 仅首次执行：全部链接访问完毕后置 hasExecuted = true
@@ -350,7 +374,7 @@ async function execute(profile, deps) {
     try { D.markExecuted(id); } catch (e) { /* 标记失败不影响访问结果 */ }
   }
 
-  return { ok: true, done: state.done, total: state.total, completed: completedAll, results: state.results, error: state.error };
+  return { ok: true, runId: state.runId, done: state.done, total: state.total, completed: completedAll, results: state.results, error: state.error };
 }
 
 // 启动环境成功后调用：不 await（fire-and-forget）。内部已吞掉所有异常，绝不产生 unhandledRejection。
@@ -363,10 +387,12 @@ function maybeStart(profile) {
 }
 
 function status(profileId) {
+  const lastRun = lastRuns.get(profileId) || null;
   const s = running.get(profileId);
-  if (!s) return { running: false };
+  if (!s) return { running: false, lastRun };
   return {
     running: true,
+    runId: s.runId,
     startedAt: s.startedAt,
     total: s.total,
     done: s.done,
@@ -374,6 +400,7 @@ function status(profileId) {
     phase: s.phase,
     results: s.results.slice(),
     error: s.error || null,
+    lastRun,
   };
 }
 

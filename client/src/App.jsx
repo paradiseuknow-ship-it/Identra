@@ -290,6 +290,66 @@ export default function App() {
     return () => { alive = false; };
   }, [profiles]);
 
+  // —— C271：自动浏览任务链接池「已完成」提示轮询 ——
+  // 后端在 launch 响应后异步执行（每个网址新开一个标签页、访问完不关闭），状态只在服务端内存：
+  // GET /api/auto-browse/status/:profileId 返回 { running, ..., lastRun }。
+  // running 期间每 5s 轮询；结束后读 lastRun：completedAll=true → 弹「自动浏览已完成：已访问 X/Y 条」。
+  // since 用于区分本轮与上一轮：只有 finishedAt >= since 才提示，避免本轮被跳过（未启用/无链接/已执行过）却弹旧完成。
+  const abPolls = useRef({});
+  const stopAutoBrowsePoll = (id) => {
+    const t = abPolls.current[id];
+    if (t) { clearTimeout(t); delete abPolls.current[id]; }
+  };
+  const resolveAutoBrowseDone = (lr, since) => {
+    if (!lr || lr.completedAll !== true) return null;            // 被关窗等中断：不弹「已完成」
+    if (Number.isFinite(since) && since > 0 && !(Number(lr.finishedAt) >= since)) return null; // 上一轮的遗留摘要
+    const done = Number(lr.done) || 0;
+    const total = Number(lr.total) || 0;
+    const failed = Number(lr.failed) || 0;
+    const msg = failed > 0
+      ? ('自动浏览已完成：已访问 ' + done + '/' + total + ' 条（' + failed + ' 条加载失败已跳过）')
+      : ('自动浏览已完成：已访问 ' + done + '/' + total + ' 条');
+    return { msg, detail: '每个网址各占一个标签页，已保留打开；可继续使用浏览器' };
+  };
+  const pollAutoBrowse = (id, since) => {
+    stopAutoBrowsePoll(id);
+    let ticks = 0;
+    const tick = async () => {
+      ticks += 1;
+      if (ticks > 720) { delete abPolls.current[id]; return; } // ≈60 分钟；链接很多时足够
+      let r = null;
+      try { r = await api.autoBrowseStatus(id); } catch (e) { /* 网络抖动 / 服务重启 ⇒ 静默重试 */ }
+      if (r && r.running) {
+        abPolls.current[id] = setTimeout(tick, 5000);
+        return;
+      }
+      delete abPolls.current[id];
+      const done = resolveAutoBrowseDone(r && r.lastRun, since);
+      if (done) toastBus.emit(done.msg, true, { detail: done.detail, durationMs: 8000 });
+    };
+    abPolls.current[id] = setTimeout(tick, 2000);
+  };
+  useEffect(() => () => {
+    Object.keys(abPolls.current).forEach((k) => stopAutoBrowsePoll(k));
+  }, []);
+  // 控制台刷新/重开后接回正在跑的那一轮自动浏览（同预热：挂到 profiles 加载完成上）
+  useEffect(() => {
+    let alive = true;
+    (async () => {
+      for (const p of profiles || []) {
+        if (!alive) return;
+        if (!(p.autoBrowse && p.autoBrowse.enabled)) continue;
+        if (abPolls.current[p.id]) continue;
+        try {
+          const r = await api.autoBrowseStatus(p.id);
+          if (!alive) return;
+          if (r && r.running && !abPolls.current[p.id]) pollAutoBrowse(p.id, 0);
+        } catch (e) { /* 静默 */ }
+      }
+    })();
+    return () => { alive = false; };
+  }, [profiles]);
+
   // C227：启动/重启是**长动作**（真机实测 41s：先经代理解析出口 IP，再拉起内核），
   // 而此前点击后界面零变化 —— 用户只能看到「点了没反应」，然后怀疑是坏了（2026-11-27 用户实测反馈）。
   // 记住每个 id 的启动开始时间，卡片据此显示「启动中… Ns」；失败原因单独留一份在卡片上，
@@ -305,7 +365,8 @@ export default function App() {
   }, [anyLaunching]);
 
   const launch = async (id) => {
-    setLaunchingAt((m) => ({ ...m, [id]: Date.now() }));
+    const launchStartedAt = Date.now();
+    setLaunchingAt((m) => ({ ...m, [id]: launchStartedAt }));
     setLaunchErr((m) => ({ ...m, [id]: null }));
     setLaunchTick(Date.now());
     notify('正在启动：解析代理出口 → 拉起浏览器，通常十几秒（代理慢时更久），请稍候');
@@ -333,6 +394,9 @@ export default function App() {
         notify('已在后台开始养 Cookie，完成后提示');
         pollWarmup(id);
       }
+      // C271：本次启动若配置了自动浏览，后台会逐条开新标签页访问；开始轮询，整轮完成后提示「已完成」。
+      const launchedProf = (profiles || []).find((x) => x.id === id);
+      if (launchedProf && launchedProf.autoBrowse && launchedProf.autoBrowse.enabled) pollAutoBrowse(id, launchStartedAt);
       await loadProfiles();
     }
     catch (e) {
