@@ -309,7 +309,7 @@ export default function App() {
     const msg = failed > 0
       ? ('自动浏览已完成：已访问 ' + done + '/' + total + ' 条（' + failed + ' 条加载失败已跳过）')
       : ('自动浏览已完成：已访问 ' + done + '/' + total + ' 条');
-    return { msg, detail: '每个网址各占一个标签页，已保留打开；可继续使用浏览器' };
+    return { msg, detail: '浏览器里已新开一个标签页显示「自动浏览已完成」；每个网址各占一个标签页，均保留打开' };
   };
   const pollAutoBrowse = (id, since) => {
     stopAutoBrowsePoll(id);

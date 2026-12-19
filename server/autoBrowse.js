@@ -10,8 +10,9 @@
 //
 // 设计边界：
 //   · 浏览器连接直接用 browserManager 的现有 session（Playwright launchPersistentContext 的 context）。
-//     每条链接 context.newPage() 开一个独立标签页：访问完不关闭，下一个网址另开新标签页（2026-12-20 用户要求），
-//     整轮结束后这些标签页保持打开（留给用户查看），本模块只清运行态、绝不 close context/浏览器。
+//     每条链接 context.newPage() 开一个独立标签页：访问完不关闭，下一个网址另开新标签页（2026-12-20 用户要求）；
+//     整轮结束后再新开一个标签页展示「自动浏览已完成」结果页（C272），所有标签页保持打开，
+//     本模块只清运行态、绝不 close context/浏览器。
 //     （Playwright 下不存在「断开自动化连接」这一步：连接生命期属于 browserManager，未调用 close 即未关闭窗口。）
 //   · 本模块把所有可变依赖做成可注入（getLinks/getSession/incrementVisit/markExecuted/timing），
 //     生产默认走 db + browserManager；守护测试注入假 page 即可离线跑完整流程（不需要真 Chromium）。
@@ -250,6 +251,96 @@ function shortErr(e) {
   return String((e && e.message) || e || '').slice(0, 160);
 }
 
+// 完成提示页（C272：用户 2026-12-20 要求「直接新建一个标签页提示完成」）。
+// 纯函数：输入本轮摘要 → 返回自包含 HTML（无外链资源，about:blank 里 setContent 渲染）。
+function escHtml(s) {
+  return String(s == null ? '' : s)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function formatDurationSec(ms) {
+  const sec = Math.max(0, Math.round((Number(ms) || 0) / 1000));
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return m > 0 ? (m + ' 分 ' + s + ' 秒') : (s + ' 秒');
+}
+
+function buildNoticeHtml(info) {
+  const i = info || {};
+  const total = Number(i.total) || 0;
+  const done = Number(i.done) || 0;
+  const failed = Math.max(0, total - done);
+  const results = Array.isArray(i.results) ? i.results : [];
+  const rows = results.map((r) => {
+    const good = r && r.ok === true;
+    return '<li>'
+      + '<span class="grp">' + escHtml(r && r.taskGroup) + '</span>'
+      + '<a href="' + escHtml(r && r.url) + '" target="_blank" rel="noopener">' + escHtml(r && r.url) + '</a>'
+      + '<span class="badge ' + (good ? 'ok' : 'bad') + '">' + (good ? '已访问' : '加载失败 · 已跳过') + '</span>'
+      + '</li>';
+  }).join('');
+  const summaryLine = '成功访问 ' + done + ' / ' + total + ' 条'
+    + (failed ? '（' + failed + ' 条加载失败已跳过）' : '');
+  const dur = formatDurationSec((Number(i.finishedAt) || 0) - (Number(i.startedAt) || 0));
+  const envPart = i.profileName ? ' · 环境「' + escHtml(i.profileName) + '」' : '';
+  return '<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">'
+    + '<meta name="viewport" content="width=device-width, initial-scale=1">'
+    + '<title>自动浏览已完成</title><style>'
+    + 'html,body{margin:0;min-height:100%;background:#0b0c10;color:#e6e8ee;font:14px/1.6 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif}'
+    + '.wrap{max-width:720px;margin:0 auto;padding:56px 24px}'
+    + '.card{background:#12141a;border:1px solid #21242d;border-radius:14px;padding:28px 28px 22px}'
+    + '.top{display:flex;align-items:center;gap:12px}'
+    + '.tick{width:36px;height:36px;border-radius:50%;background:rgba(52,211,153,.14);color:#34d399;display:flex;align-items:center;justify-content:center;font-size:20px;font-weight:700}'
+    + 'h1{margin:0;font-size:22px;font-weight:700;letter-spacing:.2px}'
+    + '.sub{margin:12px 0 0;color:#a7adbb}'
+    + '.meta{margin:6px 0 0;color:#6f7686;font-size:12.5px}'
+    + 'ul{list-style:none;margin:22px 0 0;padding:0;border-top:1px solid #21242d}'
+    + 'li{display:flex;align-items:center;gap:10px;padding:11px 0;border-bottom:1px solid #1b1e26}'
+    + '.grp{flex:none;min-width:26px;text-align:center;background:#181b22;border:1px solid #21242d;color:#9db2ff;border-radius:6px;padding:1px 7px;font-size:12px;font-weight:600}'
+    + 'a{flex:1;min-width:0;color:#e6e8ee;text-decoration:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}'
+    + 'a:hover{color:#9db2ff;text-decoration:underline}'
+    + '.badge{flex:none;font-size:12px;border-radius:999px;padding:2px 9px}'
+    + '.badge.ok{color:#34d399;background:rgba(52,211,153,.12)}'
+    + '.badge.bad{color:#f59e0b;background:rgba(245,158,11,.12)}'
+    + '.foot{margin:18px 0 0;color:#6f7686;font-size:12.5px}'
+    + '</style></head><body><div class="wrap"><div class="card">'
+    + '<div class="top"><div class="tick">✓</div><h1>自动浏览已完成</h1></div>'
+    + '<p class="sub">' + escHtml(summaryLine) + envPart + '</p>'
+    + '<p class="meta">用时 ' + escHtml(dur) + '</p>'
+    + '<ul>' + rows + '</ul>'
+    + '<p class="foot">每个网址都在独立标签页中保持打开，可继续使用浏览器；本页可直接关闭。</p>'
+    + '</div></div></body></html>';
+}
+
+// 在浏览器里新开一个标签页展示完成提示（同样不关闭，留给用户看）。
+// setContent 失败时用 data: URL 兜底；仍失败返回 false，绝不影响本轮结果。
+async function openNoticeTab(context, info) {
+  if (!context || typeof context.newPage !== 'function') return false;
+  let tab = null;
+  try {
+    tab = await context.newPage();
+  } catch (e) {
+    return false;
+  }
+  const html = buildNoticeHtml(info);
+  try {
+    if (typeof tab.setContent === 'function') {
+      await tab.setContent(html, { timeout: 10000 });
+      return true;
+    }
+  } catch (e) { /* 往下走 data: 兜底 */ }
+  try {
+    await tab.goto('data:text/html;charset=utf-8,' + encodeURIComponent(html), { timeout: 10000 });
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
 // 停留 + 平滑滚动：停留 stayMs 毫秒，期间每隔 4~8 秒执行一次 window.scrollBy（平滑随机位移）。
 // 返回 true = 完整停留结束；false = 页面/浏览器被关闭（evaluate 抛错）。
 async function dwellWithScroll(tab, stayMs, timing) {
@@ -309,6 +400,7 @@ async function execute(profile, deps) {
   running.set(id, state);
 
   let completedAll = false;
+  let noticeOpened = false;
   try {
     let interrupted = false;
     for (const link of ordered) {
@@ -349,6 +441,19 @@ async function execute(profile, deps) {
       // 注意：此处不关闭 tab —— 标签页保留；下一条链接在下一轮循环里 newPage()。
     }
     completedAll = !interrupted;
+    if (completedAll) {
+      // C272：整轮走完后在浏览器里新开一个标签页显示「自动浏览已完成」摘要（同样不关闭）。
+      // 控制台 toast 在用户切到浏览器窗口时看不到；结果页就在浏览器里，直观可见。
+      state.phase = 'notifying';
+      noticeOpened = await openNoticeTab(session.context, {
+        profileName: profile.name || id,
+        total: state.total,
+        done: state.done,
+        results: state.results.slice(),
+        startedAt: state.startedAt,
+        finishedAt: Date.now(),
+      });
+    }
   } catch (e) {
     // 用户手动关闭 Chromium / context 销毁 / 其它异常 → 静默退出，绝不向外抛
     state.error = shortErr(e);
@@ -365,6 +470,7 @@ async function execute(profile, deps) {
       done: state.done,
       failed: state.results.filter((r) => !r.ok).length,
       completedAll,
+      noticeOpened,
       error: state.error || null,
     });
   }
@@ -374,7 +480,7 @@ async function execute(profile, deps) {
     try { D.markExecuted(id); } catch (e) { /* 标记失败不影响访问结果 */ }
   }
 
-  return { ok: true, runId: state.runId, done: state.done, total: state.total, completed: completedAll, results: state.results, error: state.error };
+  return { ok: true, runId: state.runId, done: state.done, total: state.total, completed: completedAll, noticeOpened, results: state.results, error: state.error };
 }
 
 // 启动环境成功后调用：不 await（fire-and-forget）。内部已吞掉所有异常，绝不产生 unhandledRejection。
@@ -414,4 +520,5 @@ module.exports = {
   isHttpUrl, parseImportUrls, normalizeConfig, validateConfig,
   pickBalanced, shuffle, resolveGroups, selectLinks, summarizeGroups, newLink, makeLinkId,
   execute, maybeStart, status, isRunning, dwellWithScroll,
+  buildNoticeHtml, openNoticeTab,
 };

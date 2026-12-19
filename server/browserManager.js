@@ -401,6 +401,32 @@ function invalidateChromeVersionCache() {
   _chromeVerStamp = null;
 }
 
+// C272：引擎版本号的本地事实源就是 Chrome 安装目录本身 ——
+//   <Application>/<完整版本号>/ 是安装时按版本命名的子目录（内含 chrome.dll），
+//   fs 读目录零子进程、零超时、不受 PATH / 子进程创建策略影响。
+// 2026-12-20 实证：由隐藏启动器常驻的后端进程里 `execSync(powershell …)` 连续失败
+// （日志：`[ua] 读取引擎版本失败…Command failed: powershell …`），getChromeVersion 恒 null
+// ⇒ 伪造 UA 停在指纹池的未冻结版本 Chrome/148.0.3619.0，而原生 brands 是 159
+// ⇒ 启动体检报「UA 格式异常(小版本未冻结,真实 Chrome 为 N.0.0.0)」且 UA↔brands 分裂。
+// 版本目录按数值比较取最高，且必须含 chrome.dll（排除残留/非安装目录）。
+function chromeVersionFromDir(exePath) {
+  try {
+    const dir = path.dirname(exePath);
+    const vers = fs.readdirSync(dir)
+      .filter((n) => /^\d+\.\d+\.\d+\.\d+$/.test(n))
+      .filter((n) => fs.existsSync(path.join(dir, n, 'chrome.dll')))
+      .sort((a, b) => {
+        const pa = a.split('.').map(Number);
+        const pb = b.split('.').map(Number);
+        for (let i = 0; i < 4; i++) if (pa[i] !== pb[i]) return pb[i] - pa[i];
+        return 0;
+      });
+    return vers[0] || null;
+  } catch (e) {
+    return null;
+  }
+}
+
 function getChromeVersion() {
   const stamp = chromeFileStamp();
   if (_chromeVerCache && _chromeVerStamp === stamp) return _chromeVerCache;
@@ -411,6 +437,10 @@ function getChromeVersion() {
     }
     return null;
   }
+  // C272：先读安装目录里的版本号文件夹（零子进程，确定性）；读不到才退回 powershell，
+  // 两者都失败还有 CDP Browser.getVersion 兜底（captureCdpChromeVersion）。
+  const fromDir = chromeVersionFromDir(SYSTEM_CHROME);
+  if (fromDir) { _chromeVerCache = fromDir; _chromeVerStamp = stamp; return _chromeVerCache; }
   const cmd = `powershell -NoProfile -Command "(Get-Item '${SYSTEM_CHROME.replace(/'/g, "''")}').VersionInfo.ProductVersion"`;
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
@@ -2791,7 +2821,7 @@ module.exports = {
   // C230：启动方式（默认 CDP 接管）+ 其参数构造器，供守护测试断言「不带 Playwright 自动化参数」
   resolveLaunchMode, buildAttachArgs,
   humanMove, humanClick, humanType, humanScroll,
-  getChromeVersion, captureNativeUaBrands, applyHeadlessBrandContract,
+  getChromeVersion, chromeVersionFromDir, captureNativeUaBrands, applyHeadlessBrandContract,
   getPages, switchToPage, openPage, closePage, acceptDialog, dismissDialog,
   PROFILES_ROOT, // C46：暴露根路径供守护测试断言 FPB_DATA_DIR 隔离解析
   deleteProfileData, // C189：「删除环境」时可选清盘（唯一实现，路径安全由 profileDataDir 保证）

@@ -45,13 +45,13 @@ function fakeTiming() {
 }
 
 function makeSession(opts = {}) {
-  const log = { gotos: [], evals: 0, closed: false };
-  const pages = []; // 每次 newPage 建一个独立假标签页（记录各自的 goto/evaluate/close）
+  const log = { gotos: [], evals: 0, closed: false, htmls: [] };
+  const pages = []; // 每次 newPage 建一个独立假标签页（记录各自的 goto/evaluate/setContent/close）
   const stats = { newPageCalls: 0, contextClosed: false };
   const context = {
     async newPage() {
       stats.newPageCalls++;
-      const pl = { gotos: [], evals: 0, closed: false };
+      const pl = { gotos: [], evals: 0, closed: false, html: null };
       const page = {
         async goto(url) {
           log.gotos.push(url); pl.gotos.push(url);
@@ -59,6 +59,9 @@ function makeSession(opts = {}) {
             throw new Error('page.goto: Timeout 30000ms exceeded.');
           }
           return null;
+        },
+        async setContent(html) {
+          pl.html = String(html); log.htmls.push(String(html));
         },
         async evaluate() {
           log.evals++; pl.evals++;
@@ -207,6 +210,28 @@ function mkDeps({ links, session, timing, increments, marked }) {
   const sums = ab.summarizeGroups(pool);
   ok('summarizeGroups 汇总数量/启用/累计访问', sums.length === 4 && sums[0].name === 'A' && sums[0].total === 2 && sums[0].visits === 5);
 
+  // C272：完成提示页 HTML（纯函数）
+  const noticeHtml = ab.buildNoticeHtml({
+    profileName: '<b>环境</b>',
+    total: 2,
+    done: 1,
+    startedAt: 1000,
+    finishedAt: 66000,
+    results: [
+      { taskGroup: 'A', url: 'https://a.example/1?x=1&y=2', ok: true },
+      { taskGroup: 'B', url: 'https://b.example/2', ok: false },
+    ],
+  });
+  ok('buildNoticeHtml：含完成标题 / 成功访问 1 / 2 条 / 失败计数 / 用时 1 分 5 秒',
+    /<title>自动浏览已完成<\/title>/.test(noticeHtml) && /自动浏览已完成/.test(noticeHtml)
+    && /成功访问 1 \/ 2 条（1 条加载失败已跳过）/.test(noticeHtml) && /用时 1 分 5 秒/.test(noticeHtml));
+  ok('buildNoticeHtml：结果行区分已访问 / 加载失败 · 已跳过',
+    /已访问/.test(noticeHtml) && /加载失败 · 已跳过/.test(noticeHtml) && noticeHtml.includes('https://a.example/1?x=1&amp;y=2'));
+  ok('buildNoticeHtml：对分组/环境名/URL 做 HTML 转义（不注入标签）',
+    noticeHtml.includes('&lt;b&gt;环境&lt;/b&gt;') && !noticeHtml.includes('<b>环境</b>'));
+  ok('buildNoticeHtml：不含外部资源引用（img/script/link 外链全无）',
+    !/<(script|img|link)\b/i.test(noticeHtml) && !/https?:\/\/[^"'<>]*\.(js|css|png|jpg)/i.test(noticeHtml.replace(/<a [^>]*>/g, '')));
+
   // -------------------------------------------------------------------------
   // 2. db 层（临时数据根）
   // -------------------------------------------------------------------------
@@ -259,12 +284,13 @@ function mkDeps({ links, session, timing, increments, marked }) {
     const increments = [];
     const marked = [];
     const { session, log, stats, pages } = makeSession();
-    const p = mkProfile({ autoBrowse: { enabled: true, groups: null, minSeconds: 1, maxSeconds: 1, frequency: 'always' } });
+    const p = mkProfile({ name: '测试环境', autoBrowse: { enabled: true, groups: null, minSeconds: 1, maxSeconds: 1, frequency: 'always' } });
     const r = await ab.execute(p, mkDeps({ links: poolLinks(), session, increments, marked }));
     ok('execute 正常：3 组各抽 1 条 → done=3 total=3', r.ok === true && r.done === 3 && r.total === 3, JSON.stringify(r));
-    ok('execute 正常：每条链接各开一个新标签页（newPage 3 次）', stats.newPageCalls === 3, 'calls=' + stats.newPageCalls);
-    ok('execute 正常：每个标签页各自加载 1 条链接（3 个 page 各 1 次 goto）',
-      pages.length === 3 && pages.every((x) => x.log.gotos.length === 1) && log.gotos.length === 3,
+    ok('execute 正常：每条链接各开一个新标签页 + 完成后另开 1 个提示页（newPage 4 次）', stats.newPageCalls === 4, 'calls=' + stats.newPageCalls);
+    const linkPages = pages.filter((x) => x.log.gotos.length > 0);
+    ok('execute 正常：每个网址标签页各自加载 1 条链接（3 个 page 各 1 次 goto）',
+      linkPages.length === 3 && linkPages.every((x) => x.log.gotos.length === 1) && log.gotos.length === 3,
       JSON.stringify(pages.map((x) => x.log.gotos)));
     ok('execute 正常：完整停留后每条约 increment 1 次（共 3 次、id 等于所抽 3 条）',
       increments.length === 3 && new Set(increments).size === 3 && increments.includes('A1') && increments.includes('B1') && increments.includes('C1'),
@@ -272,10 +298,22 @@ function mkDeps({ links, session, timing, increments, marked }) {
     ok('execute 正常：always 不写 hasExecuted 标记', marked.length === 0);
     ok('execute 正常：全部标签页均未关闭（保留给用户），context 也未关闭（浏览器保持开启）',
       pages.every((x) => x.log.closed === false) && log.closed === false && stats.contextClosed === false);
+    // C272：完成后新开一个标签页显示「自动浏览已完成」摘要（不走导航，setContent 渲染）
+    const noticePages = pages.filter((x) => typeof x.log.html === 'string');
+    const noticeHtml = noticePages.length === 1 ? noticePages[0].log.html : '';
+    ok('execute 正常：新开 1 个提示标签页（第 4 个 page，无 goto，setContent 完成页）',
+      pages.length === 4 && noticePages.length === 1 && noticePages[0] === pages[3] && noticePages[0].log.gotos.length === 0,
+      JSON.stringify(pages.map((x) => ({ g: x.log.gotos.length, h: typeof x.log.html }))));
+    ok('execute 正常：提示页内容含「自动浏览已完成」/「成功访问 3 / 3 条」/ 3 条链接 / 环境名 / 保留标签页说明',
+      /自动浏览已完成/.test(noticeHtml) && /成功访问 3 \/ 3 条/.test(noticeHtml)
+      && noticeHtml.includes('https://a.example/1') && noticeHtml.includes('https://b.example/1') && noticeHtml.includes('https://c.example/1')
+      && noticeHtml.includes('测试环境') && /独立标签页中保持打开/.test(noticeHtml)
+      && /<title>自动浏览已完成<\/title>/.test(noticeHtml), noticeHtml.slice(0, 200));
+    ok('execute 正常：返回 noticeOpened=true 且 lastRun 记录 noticeOpened=true', r.noticeOpened === true);
     ok('execute 正常：结束后状态已清理（isRunning=false）', ab.isRunning('p_test') === false);
     const st = ab.status('p_test');
-    ok('execute 正常：status().lastRun 记录完成摘要（completedAll=true / done=3 / total=3 / failed=0）',
-      st.running === false && !!st.lastRun && st.lastRun.completedAll === true && st.lastRun.done === 3 && st.lastRun.total === 3 && st.lastRun.failed === 0,
+    ok('execute 正常：status().lastRun 记录完成摘要（completedAll=true / done=3 / total=3 / failed=0 / noticeOpened=true）',
+      st.running === false && !!st.lastRun && st.lastRun.completedAll === true && st.lastRun.done === 3 && st.lastRun.total === 3 && st.lastRun.failed === 0 && st.lastRun.noticeOpened === true,
       JSON.stringify(st));
   }
 
@@ -290,8 +328,12 @@ function mkDeps({ links, session, timing, increments, marked }) {
     ok('execute 超时：失败那条不计数，其余 2 条计数（done=2）', r.done === 2 && increments.length === 2
       && !increments.includes('A1') && increments.includes('B1') && increments.includes('C1'), JSON.stringify({ r, increments }));
     ok('execute 超时：结果里明确 ok=false', r.results.some((x) => x.id === 'A1' && x.ok === false));
-    ok('execute 超时：超时的标签页也不关闭（3 个 page 均未 close）',
-      stats.newPageCalls === 3 && pages.every((x) => x.log.closed === false) && stats.contextClosed === false);
+    ok('execute 超时：超时的标签页也不关闭（4 个 page 均未 close）',
+      stats.newPageCalls === 4 && pages.every((x) => x.log.closed === false) && stats.contextClosed === false);
+    ok('execute 超时：仍有完成提示页，且如实写「成功访问 2 / 3 条（1 条加载失败已跳过）」+ 该条标「加载失败」',
+      pages.length === 4 && typeof pages[3].log.html === 'string'
+      && /成功访问 2 \/ 3 条（1 条加载失败已跳过）/.test(pages[3].log.html)
+      && /加载失败 · 已跳过/.test(pages[3].log.html), (pages[3] && pages[3].log.html || '').slice(0, 160));
     ok('execute 超时：lastRun 记 failed=1 / completedAll=true', ab.status('p_timeout').lastRun && ab.status('p_timeout').lastRun.failed === 1
       && ab.status('p_timeout').lastRun.completedAll === true);
   }
@@ -320,7 +362,7 @@ function mkDeps({ links, session, timing, increments, marked }) {
 
     const p2 = { ...p, hasExecuted: true };
     const r2 = await ab.execute(p2, mkDeps({ links: poolLinks(), session, increments, marked }));
-    ok('firstOnly 已执行后再次启动 → skipped=already_executed（不建新页）', r2.skipped === 'already_executed' && stats.newPageCalls === 3,
+    ok('firstOnly 已执行后再次启动 → skipped=already_executed（不建新页，也不开提示页）', r2.skipped === 'already_executed' && stats.newPageCalls === 4,
       JSON.stringify(r2) + ' calls=' + stats.newPageCalls);
   }
 
@@ -328,7 +370,7 @@ function mkDeps({ links, session, timing, increments, marked }) {
   {
     const increments = [];
     const marked = [];
-    const { session } = makeSession({ throwOnEval: true });
+    const { session, pages: closedPages } = makeSession({ throwOnEval: true });
     // 用 10s 停留确保会走到 evaluate；random=0.5 → 6000ms 后第一次 evaluate 抛错
     const p = mkProfile({ id: 'p_closed', autoBrowse: { enabled: true, groups: null, minSeconds: 10, maxSeconds: 10, frequency: 'firstOnly' } });
     let threw = false;
@@ -337,6 +379,8 @@ function mkDeps({ links, session, timing, increments, marked }) {
     ok('窗口关闭：execute 不向外抛异常', threw === false);
     ok('窗口关闭：未完整停留 → 不计入 visitCount', increments.length === 0, JSON.stringify(increments));
     ok('窗口关闭：未全部访问完毕 → 不写 hasExecuted', marked.length === 0);
+    ok('窗口关闭：中断时不新开完成提示页（不弹「已完成」）',
+      closedPages.every((x) => x.log.html === null) && r.noticeOpened === false, JSON.stringify(r));
     ok('窗口关闭：运行态已清理（不会卡死后续调度）', ab.isRunning('p_closed') === false);
     const stClosed = ab.status('p_closed');
     ok('窗口关闭：lastRun 记 completedAll=false（前端据此不弹「已完成」）',
